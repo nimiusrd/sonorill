@@ -5,11 +5,12 @@ use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Write};
 use std::process::ExitCode;
 
-const USAGE: &str = "Usage: sonorill [--waveform] <FILE.wav | - | --demo>
+const USAGE: &str = "Usage: sonorill [--waveform] <FILE.wav | - | --demo | --demo-beats>
 Analyze a WAV file or standard input (-) and write JSON to standard output.
 
   --waveform   Include up to 512 min/max pairs
   --demo       Analyze a synthetic 750 Hz tone with leading and trailing silence
+  --demo-beats Analyze a 120 BPM click track with a 250 ms lead-in
   -h, --help   Show this help
   -V, --version  Show the version";
 
@@ -43,6 +44,7 @@ fn run() -> Result<(), Error> {
             )?);
         }
         Some("--demo") => demo()?,
+        Some("--demo-beats") => demo_beats()?,
         Some("-") => analyze_wav(io::stdin().lock())?,
         Some(arg) if arg.starts_with('-') => {
             return Err(
@@ -76,6 +78,20 @@ fn demo() -> Result<Report, Error> {
     analyzer.finish()
 }
 
+fn demo_beats() -> Result<Report, Error> {
+    let mut analyzer = Analyzer::new(48_000, 1)?;
+    let mut beat = vec![0.0; 24_000];
+    for (i, sample) in beat[..480].iter_mut().enumerate() {
+        let t = i as f64 / 48_000.0;
+        *sample = ((TAU * 1_000.0 * t).cos() * (-500.0 * t).exp()) as f32;
+    }
+    analyzer.process(&beat[12_000..])?;
+    for _ in 0..12 {
+        analyzer.process(&beat)?;
+    }
+    analyzer.finish()
+}
+
 fn number(value: Option<f64>) -> String {
     value.map_or_else(|| "null".into(), |v| v.to_string())
 }
@@ -105,6 +121,11 @@ fn write_report(out: &mut impl Write, r: &Report, waveform: bool) -> io::Result<
     writeln!(out, "  \"rms\": {},", r.rms)?;
     writeln!(out, "  \"peak_dbfs\": {},", number(r.peak_dbfs()))?;
     writeln!(out, "  \"rms_dbfs\": {},", number(r.rms_dbfs()))?;
+    writeln!(out, "  \"bpm\": {},", number(r.rhythm.bpm))?;
+    writeln!(out, "  \"tempo_confidence\": {},", r.rhythm.confidence)?;
+    write!(out, "  \"beat_frames\": ")?;
+    array(out, r.rhythm.beat_frames.iter())?;
+    writeln!(out, ",")?;
     write!(out, "  \"silence_frames\": ")?;
     array(
         out,

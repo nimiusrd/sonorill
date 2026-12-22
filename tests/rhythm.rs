@@ -1,0 +1,142 @@
+use sonorill::{Analyzer, Rhythm};
+use std::f64::consts::TAU;
+use std::process::Command;
+
+fn analyze(rate: u32, samples: &[f32]) -> Rhythm {
+    let mut analyzer = Analyzer::new(rate, 1).unwrap();
+    analyzer.process(samples).unwrap();
+    analyzer.finish().unwrap().rhythm
+}
+
+fn impulses(frames: &[u64]) -> Vec<f32> {
+    let mut audio = vec![0.0; *frames.last().unwrap() as usize + 1];
+    for &frame in frames {
+        audio[frame as usize] = 0.8;
+    }
+    audio
+}
+
+#[test]
+fn click_tracks_recover_tempo_and_positions_including_partial_tail() {
+    for (rate, bpm) in [
+        (8_000, 40.0),
+        (11_025, 85.0),
+        (44_100, 123.4),
+        (16_000, 170.0),
+        (48_000, 240.0),
+    ] {
+        let expected: Vec<u64> = (0..12)
+            .map(|i| 137 + (f64::from(rate) * 60.0 * f64::from(i) / bpm).round() as u64)
+            .collect();
+        let rhythm = analyze(rate, &impulses(&expected));
+        assert!((rhythm.bpm.unwrap() - bpm).abs() < 0.02, "{rhythm:?}");
+        assert!((0.7..=1.0).contains(&rhythm.confidence));
+        assert_eq!(rhythm.beat_frames, expected);
+    }
+}
+
+#[test]
+fn split_frames_and_opposite_polarity_do_not_change_beat_times() {
+    let expected: Vec<_> = (0..10).map(|i| 123 + i * 4_000).collect();
+    let stereo: Vec<_> = impulses(&expected)
+        .into_iter()
+        .flat_map(|s| [s, -s])
+        .collect();
+    let mut reference = Analyzer::new(8_000, 2).unwrap();
+    reference.process(&stereo).unwrap();
+    let reference = reference.finish().unwrap().rhythm;
+    assert_eq!(reference.bpm, Some(120.0));
+    assert_eq!(reference.beat_frames, expected);
+    for size in [1, 73, 160, 4097] {
+        let mut analyzer = Analyzer::new(8_000, 2).unwrap();
+        for block in stereo.chunks(size) {
+            analyzer.process(block).unwrap();
+        }
+        assert_eq!(analyzer.finish().unwrap().rhythm, reference);
+    }
+}
+
+#[test]
+fn stays_on_the_main_pulse_across_weak_subdivisions() {
+    let frames: Vec<_> = (0..24).map(|i| 500 + i * 4_800).collect();
+    let mut audio = impulses(&frames);
+    for &frame in &frames[1..] {
+        audio[frame as usize - 2_400] = 0.2;
+    }
+    let rhythm = analyze(8_000, &audio);
+    assert_eq!(rhythm.bpm, Some(100.0));
+    assert_eq!(rhythm.beat_frames, frames);
+}
+
+#[test]
+fn measured_beats_follow_jitter_and_skip_missing_hits_and_long_rests() {
+    let frames: Vec<_> = (0..28)
+        .filter(|i| !matches!(i, 4 | 10..=16))
+        .map(|i| 4_000 * i + [10, 78, 48, 34][i as usize % 4])
+        .collect();
+    let rhythm = analyze(8_000, &impulses(&frames));
+    assert!((rhythm.bpm.unwrap() - 120.0).abs() < 0.4);
+    assert_eq!(rhythm.beat_frames, frames);
+}
+
+#[test]
+fn alternating_drums_remain_a_single_pulse_over_a_sustained_tone() {
+    let rate = 11_025;
+    let time = |i: usize| (i as f64 * 60.0 * f64::from(rate) / 140.0).round() as usize + 1_440;
+    let mut audio: Vec<_> = (0..time(24))
+        .map(|i| (0.08 * (TAU * 260.0 * i as f64 / f64::from(rate)).sin()) as f32)
+        .collect();
+    for i in 0..24 {
+        let (freq, level) = if i % 2 == 0 {
+            (70.0, 0.6)
+        } else {
+            (1_800.0, 0.34)
+        };
+        for j in 0..1_100 {
+            let t = j as f64 / f64::from(rate);
+            audio[time(i) + j] += (level * (TAU * freq * t).sin() * (-38.0 * t).exp()) as f32;
+        }
+    }
+    let rhythm = analyze(rate, &audio);
+    assert!((rhythm.bpm.unwrap() - 140.0).abs() < 0.3, "{rhythm:?}");
+    assert_eq!(rhythm.beat_frames.len(), 24);
+    for (i, &beat) in rhythm.beat_frames.iter().enumerate() {
+        assert!((beat as usize).abs_diff(time(i)) < rate as usize / 50);
+    }
+}
+
+#[test]
+fn silence_steady_tones_and_insufficient_or_irregular_hits_have_no_tempo() {
+    let rate = 8_000;
+    for frequency in [0.0, 2.0, 20.0, 440.0, 3_998.0] {
+        let audio: Vec<_> = (0..rate * 4)
+            .map(|i| (TAU * frequency * f64::from(i) / f64::from(rate)).sin() as f32)
+            .collect();
+        assert_eq!(analyze(rate, &audio), Rhythm::default(), "{frequency} Hz");
+    }
+    for frames in [
+        &[0, 4000, 8000][..],
+        &[0, 2310, 12500, 14000, 20560, 24700, 27940],
+    ] {
+        assert_eq!(analyze(rate, &impulses(frames)), Rhythm::default());
+    }
+}
+
+#[test]
+fn cli_distinguishes_rhythmic_and_tonal_demos() {
+    let cli = |arg| {
+        let out = Command::new(env!("CARGO_BIN_EXE_sonorill"))
+            .arg(arg)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let beats = cli("--demo-beats");
+    assert!(beats.contains("\"bpm\": 120,"));
+    assert!(beats.contains("\"beat_frames\": [12000, 36000, 60000,"));
+    let tone = cli("--demo");
+    assert!(tone.contains("\"bpm\": null,"));
+    assert!(tone.contains("\"tempo_confidence\": 0,"));
+    assert!(tone.contains("\"beat_frames\": [],"));
+}

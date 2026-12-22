@@ -155,6 +155,24 @@ fn pipe(bytes: &[u8]) -> std::process::Output {
 }
 
 #[test]
+fn wav_and_cli_keep_the_original_beat_frame_numbers() {
+    let mut audio = vec![128; 44_100 * 4];
+    let expected = [0, 29_400, 58_800, 88_200, 117_600, 147_000];
+    for &frame in &expected {
+        audio[frame as usize] = 255;
+    }
+    let bytes = wav(&format(1, 1, 8), &audio);
+    let r = analyze_wav(&bytes[..]).unwrap();
+    assert_eq!(r.rhythm.bpm, Some(90.0));
+    assert_eq!(r.rhythm.beat_frames, expected);
+    let output = pipe(&bytes);
+    assert!(output.status.success());
+    let json = String::from_utf8(output.stdout).unwrap();
+    assert!(json.contains("\"bpm\": 90,"));
+    assert!(json.contains("\"beat_frames\": [0, 29400, 58800, 88200, 117600, 147000]"));
+}
+
+#[test]
 fn cli_reads_pipes_and_writes_finite_json_values() {
     let output = pipe(&wav(&format(1, 1, 8), &[128]));
     assert!(output.status.success());

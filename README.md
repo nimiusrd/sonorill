@@ -2,8 +2,8 @@
 
 [日本語](README.ja.md)
 
-Sonorill measures levels, finds quiet passages, builds a waveform preview and
-summarizes the frequency content of an audio stream. The Rust library and CLI
+Sonorill estimates tempo, locates beats, measures levels, finds quiet passages,
+builds a waveform preview and summarizes the spectrum. The Rust library and CLI
 use only the standard library. The build and tests have no third-party dependencies.
 
 ## Try it
@@ -17,6 +17,10 @@ cargo run --frozen --quiet --release -- --demo
 The demo analyzes one second of a 750 Hz tone at half amplitude, with 250 ms
 of silence on each side. Look for `dominant_hz` of 750, `peak_dbfs` near −6.02
 and `silence_frames` of `[[0, 12000], [60000, 72000]]`. No audio device is used.
+
+To test beat detection, run `target/release/sonorill --demo-beats`. The first
+of twelve clicks is at frame 12,000 (0.25 s at 48 kHz). Each subsequent click
+is 24,000 frames later, giving 120 BPM. The steady tone above has no tempo.
 
 Run the same executable on a WAV file or a pipe. The CLI writes one JSON object
 to stdout and reports errors on stderr with a nonzero exit code.
@@ -71,6 +75,9 @@ incomplete final frames and non-finite samples.
 | `frames`, `sample_rate`, `channels`, `duration_seconds` | Duration equals frame count divided by sample rate. |
 | `peak`, `rms` | Maximum absolute sample and root mean square over all samples. |
 | `peak_dbfs`, `rms_dbfs` | 20 × log₁₀ of the matching linear amplitude. Zero maps to `null`. These are sample-level measurements. |
+| `bpm` | One representative tempo in the range 40–240 BPM, or `null` if no stable pulse is found. |
+| `tempo_confidence` | Periodicity score from 0 to 1. Higher values indicate stronger repetition. The score is zero without a tempo. |
+| `beat_frames` | Ordered, zero-based frame indices. Divide by `sample_rate` for seconds. Empty without a tempo. |
 | `silence_frames` | Half-open ranges `[start, end)` lasting at least 100 ms where every channel stays at or below −60 dBFS. Divide indices by the sample rate for seconds. |
 | `waveform`, `frames_per_bin` | With `--waveform`, up to 512 ordered `[min, max]` pairs across channels. The last bin may be shorter. Always available in the library. |
 | `dominant_hz`, `centroid_hz` | Strongest bin center (including DC) and power-weighted mean frequency. Both are `null` for zero power. |
@@ -82,9 +89,25 @@ polarities cannot cancel. Bin spacing is `sample_rate / 4096` Hz. A 440 Hz tone
 at 44.1 kHz can peak at 441.43 Hz. The strongest bin identifies a spectral peak,
 which may be a harmonic of the perceived pitch.
 
+## Tempo and beats
+
+The library exposes `report.rhythm.bpm`, `report.rhythm.confidence` and
+`report.rhythm.beat_frames` when analysis finishes. The [detector](src/rhythm.rs)
+looks for sudden rises in three frequency bands every 10 ms. Repeated onset
+intervals vote for a tempo. The tracker then links attacks close to that pulse,
+allowing timing variations and gaps. It reports observed beats only, so a
+missing hit or a long rest can leave a gap in the list.
+
+At least four aligned attacks are required. Very quiet or unmetered audio may
+yield no estimate. The score measures repetition and has no probability
+interpretation. Strong subdivisions can double the estimate, and prominent
+accents can halve it. For music that changes tempo, the report describes one
+prevailing pulse and may omit sections that do not follow it.
+
 The PCM buffer scales with channel count. The waveform merges neighboring
-bins as needed. Only the list of silence ranges grows with the number of
-detected intervals. Run analysis on a worker if playback has a real-time deadline.
+bins as needed. Memory for silence ranges, candidate attacks and detected
+beats scales with the number of events. Run analysis on a worker if playback
+has a real-time deadline.
 
 ## Development
 

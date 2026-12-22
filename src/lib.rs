@@ -1,4 +1,4 @@
-//! Streaming waveform, level, silence and frequency analysis.
+//! Streaming waveform, level, silence, rhythm and frequency analysis.
 //!
 //! Feed interleaved PCM to [Analyzer] or pass a WAV stream to [analyze_wav].
 //!
@@ -15,17 +15,22 @@
 //! ```
 
 mod error;
+mod rhythm;
 mod spectrum;
 mod wav;
 mod waveform;
 
 pub use error::Error;
+pub use rhythm::Rhythm;
 pub use spectrum::{BAND_EDGES_HZ, FFT_SIZE, Spectrum};
 pub use wav::analyze_wav;
 pub use waveform::{Envelope, Waveform};
 
+use rhythm::RhythmAnalyzer;
 use spectrum::SpectralAnalyzer;
 use std::ops::Range;
+
+const SILENCE_PEAK: f32 = 0.001;
 
 /// One report per stream. Frame indices count all channels at one time instant.
 #[derive(Debug, PartialEq)]
@@ -46,6 +51,8 @@ pub struct Report {
     pub waveform: Waveform,
     /// Power distribution averaged over time and channels.
     pub spectrum: Spectrum,
+    /// Representative tempo and detected beat positions.
+    pub rhythm: Rhythm,
 }
 
 impl Report {
@@ -82,6 +89,7 @@ pub struct Analyzer {
     silence: Vec<Range<u64>>,
     waveform: Waveform,
     spectrum: SpectralAnalyzer,
+    rhythm: RhythmAnalyzer,
 }
 
 impl Analyzer {
@@ -101,6 +109,7 @@ impl Analyzer {
             silence: Vec::new(),
             waveform: Waveform::new(),
             spectrum: SpectralAnalyzer::new(usize::from(channels)),
+            rhythm: RhythmAnalyzer::new(sample_rate, channels),
         })
     }
 
@@ -141,12 +150,13 @@ impl Analyzer {
         }
         let peak = min.abs().max(max.abs());
         self.peak = self.peak.max(peak);
-        if peak <= 0.001 {
+        if peak <= SILENCE_PEAK {
             self.quiet_since.get_or_insert(self.frames);
         } else if self.quiet_since.is_some() {
             self.end_silence();
         }
         self.waveform.push(self.frames, Envelope { min, max });
+        self.rhythm.push(frame, peak, self.frames);
         self.spectrum.push(frame);
         self.frames += 1;
     }
@@ -169,6 +179,8 @@ impl Analyzer {
             return Err(Error::EmptyInput);
         }
         self.end_silence();
+        let spectrum = self.spectrum.finish(self.sample_rate);
+        let rhythm = self.rhythm.finish(&spectrum);
         Ok(Report {
             sample_rate: self.sample_rate,
             channels: self.channels,
@@ -177,7 +189,8 @@ impl Analyzer {
             rms: (self.sum_squares / (self.frames as f64 * f64::from(self.channels))).sqrt(),
             silence: self.silence,
             waveform: self.waveform,
-            spectrum: self.spectrum.finish(self.sample_rate),
+            spectrum,
+            rhythm,
         })
     }
 }
