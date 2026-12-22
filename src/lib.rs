@@ -1,0 +1,183 @@
+//! Streaming waveform, level, silence and frequency analysis.
+//!
+//! Feed interleaved PCM to [Analyzer] or pass a WAV stream to [analyze_wav].
+//!
+//! ```
+//! use sonorill::Analyzer;
+//!
+//! let mut analyzer = Analyzer::new(48_000, 2)?;
+//! analyzer.process(&[0.25, -0.25, 0.5])?;
+//! analyzer.process(&[-0.5])?;
+//! let report = analyzer.finish()?;
+//! assert_eq!(report.frames, 2);
+//! assert_eq!(report.peak, 0.5);
+//! # Ok::<(), sonorill::Error>(())
+//! ```
+
+mod error;
+mod spectrum;
+mod wav;
+mod waveform;
+
+pub use error::Error;
+pub use spectrum::{BAND_EDGES_HZ, FFT_SIZE, Spectrum};
+pub use wav::analyze_wav;
+pub use waveform::{Envelope, Waveform};
+
+use spectrum::SpectralAnalyzer;
+use std::ops::Range;
+
+/// One report per stream. Frame indices count all channels at one time instant.
+#[derive(Debug, PartialEq)]
+pub struct Report {
+    /// Frames per second.
+    pub sample_rate: u32,
+    /// Number of interleaved channels.
+    pub channels: u16,
+    /// Total number of complete frames.
+    pub frames: u64,
+    /// Largest absolute sample across all channels, in linear units.
+    pub peak: f32,
+    /// Root mean square across all samples, in linear units.
+    pub rms: f64,
+    /// Half-open frame ranges at or below -60 dBFS on every channel for at least 100 ms.
+    pub silence: Vec<Range<u64>>,
+    /// Time-ordered min/max envelopes for display.
+    pub waveform: Waveform,
+    /// Power distribution averaged over time and channels.
+    pub spectrum: Spectrum,
+}
+
+impl Report {
+    /// Duration of this stream in seconds.
+    pub fn duration_seconds(&self) -> f64 {
+        self.frames as f64 / f64::from(self.sample_rate)
+    }
+
+    /// Sample peak in dBFS, or None for digital silence.
+    pub fn peak_dbfs(&self) -> Option<f64> {
+        dbfs(f64::from(self.peak))
+    }
+
+    /// RMS in dBFS, referenced to a unit-amplitude square wave.
+    /// Returns None for digital silence.
+    pub fn rms_dbfs(&self) -> Option<f64> {
+        dbfs(self.rms)
+    }
+}
+
+fn dbfs(amplitude: f64) -> Option<f64> {
+    (amplitude > 0.0).then(|| 20.0 * amplitude.log10())
+}
+
+/// An incremental analyzer for a single PCM stream.
+pub struct Analyzer {
+    sample_rate: u32,
+    channels: u16,
+    frames: u64,
+    partial: Vec<f32>,
+    peak: f32,
+    sum_squares: f64,
+    quiet_since: Option<u64>,
+    silence: Vec<Range<u64>>,
+    waveform: Waveform,
+    spectrum: SpectralAnalyzer,
+}
+
+impl Analyzer {
+    /// Create an analyzer for a positive sample rate and 1 to 32 channels.
+    pub fn new(sample_rate: u32, channels: u16) -> Result<Self, Error> {
+        if sample_rate == 0 || !(1..=32).contains(&channels) {
+            return Err(Error::InvalidFormat);
+        }
+        Ok(Self {
+            sample_rate,
+            channels,
+            frames: 0,
+            partial: Vec::with_capacity(usize::from(channels)),
+            peak: 0.0,
+            sum_squares: 0.0,
+            quiet_since: None,
+            silence: Vec::new(),
+            waveform: Waveform::new(),
+            spectrum: SpectralAnalyzer::new(usize::from(channels)),
+        })
+    }
+
+    /// Append interleaved PCM, with 1.0 representing full scale. No clipping is applied.
+    /// Chunks can end mid-frame. Non-finite input rejects the entire chunk.
+    pub fn process(&mut self, mut samples: &[f32]) -> Result<(), Error> {
+        if !samples.iter().all(|s| s.is_finite()) {
+            return Err(Error::NonFiniteSample);
+        }
+        let channels = usize::from(self.channels);
+        if !self.partial.is_empty() {
+            let take = samples.len().min(channels - self.partial.len());
+            self.partial.extend_from_slice(&samples[..take]);
+            if self.partial.len() < channels {
+                return Ok(());
+            }
+            let mut frame = std::mem::take(&mut self.partial);
+            self.push_frame(&frame);
+            frame.clear();
+            self.partial = frame;
+            samples = &samples[take..];
+        }
+        let mut frames = samples.chunks_exact(channels);
+        for frame in &mut frames {
+            self.push_frame(frame);
+        }
+        self.partial.extend_from_slice(frames.remainder());
+        Ok(())
+    }
+
+    fn push_frame(&mut self, frame: &[f32]) {
+        let mut min = frame[0];
+        let mut max = frame[0];
+        for &sample in frame {
+            min = min.min(sample);
+            max = max.max(sample);
+            self.sum_squares += f64::from(sample).powi(2);
+        }
+        let peak = min.abs().max(max.abs());
+        self.peak = self.peak.max(peak);
+        if peak <= 0.001 {
+            self.quiet_since.get_or_insert(self.frames);
+        } else if self.quiet_since.is_some() {
+            self.end_silence();
+        }
+        self.waveform.push(self.frames, Envelope { min, max });
+        self.spectrum.push(frame);
+        self.frames += 1;
+    }
+
+    fn end_silence(&mut self) {
+        if let Some(start) = self.quiet_since.take() {
+            let minimum = u64::from(self.sample_rate).div_ceil(10);
+            if self.frames - start >= minimum {
+                self.silence.push(start..self.frames);
+            }
+        }
+    }
+
+    /// Flush the final window. Empty and incomplete streams return an error.
+    pub fn finish(mut self) -> Result<Report, Error> {
+        if !self.partial.is_empty() {
+            return Err(Error::PartialFrame);
+        }
+        if self.frames == 0 {
+            return Err(Error::EmptyInput);
+        }
+        self.end_silence();
+        Ok(Report {
+            sample_rate: self.sample_rate,
+            channels: self.channels,
+            frames: self.frames,
+            peak: self.peak,
+            rms: (self.sum_squares / (self.frames as f64 * f64::from(self.channels))).sqrt(),
+            silence: self.silence,
+            waveform: self.waveform,
+            spectrum: self.spectrum.finish(self.sample_rate),
+        })
+    }
+}

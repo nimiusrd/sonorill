@@ -1,0 +1,15 @@
+[package]
+name = "sonorill"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+description = "Streaming audio analysis in safe Rust with zero dependencies"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+categories = ["multimedia::audio", "command-line-utilities"]
+keywords = ["audio", "analysis", "spectrum", "waveform", "wav"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
