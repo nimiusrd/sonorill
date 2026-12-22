@@ -2,8 +2,9 @@
 
 [日本語](README.ja.md)
 
-Sonorill estimates tempo and key, locates beats, measures levels, finds quiet
-passages and summarizes waveform, spectrum and chroma. The Rust library and CLI
+Sonorill analyzes music and finds similar tracks in a local collection. It
+estimates tempo and key, locates beats, measures levels, finds quiet passages
+and summarizes waveform, spectrum and chroma. The Rust library and CLI
 use only the standard library. The build and tests have no third-party dependencies.
 
 ## Try it
@@ -25,6 +26,9 @@ is 24,000 frames later, giving 120 BPM. The steady tone above has no tempo.
 Run `target/release/sonorill --demo-key` to analyze a C–F–G–C progression.
 Look for `"key": "C major"` and the strongest chroma values at C and G.
 
+Run `target/release/sonorill --demo-similar` to rank three synthetic tracks
+against a 220 Hz pulse at 120 BPM. The 220 Hz track at 122 BPM comes first.
+
 Run the same executable on a WAV file or a pipe. The CLI writes one JSON object
 to stdout and reports errors on stderr with a nonzero exit code.
 
@@ -33,6 +37,40 @@ target/release/sonorill track.wav
 target/release/sonorill --waveform track.wav > report.json
 target/release/sonorill - < track.wav
 ```
+
+## Find similar tracks
+
+Give the query WAV first, followed by files or directories. The second
+example gives tempo three times as much weight as timbre.
+
+```sh
+target/release/sonorill --similar --limit 5 track.wav ./music
+target/release/sonorill --similar --weights tempo=3,timbre=1 track.wav a.wav b.wav
+```
+
+The JSON `matches` array contains up to ten results by default, ordered by
+descending `score` and then by absolute `path`. Each result includes the
+individual scores in `components`. A score closer to 1 means a closer match.
+
+| Component | Default weight | Features compared |
+| --- | ---: | --- |
+| `timbre` | 30 | Seven-band power overlap, brightness and bass fraction |
+| `harmony` | 20 | Chroma overlap, without transposition |
+| `tempo` | 15 | Log BPM ratio, scoring 1 at equal speed and 0 at half or double speed and beyond |
+| `rhythm` | 10 | Pulse regularity and density |
+| `energy` | 10 | Overall intensity |
+| `structure` | 15 | Level contour, dynamics, contrast and complexity |
+
+With `--weights`, use integers from 0 to 65535 and at least one positive
+weight. Omitted weights become zero. Missing BPM or chroma in either track
+gives a `null` component. The score is the weighted mean of available
+components. Candidates with no comparable weighted features are omitted.
+
+Directory searches include `.wav` files recursively, ignoring extension case
+and skipping symlinks within directories. Search uses UTF-8 paths, excludes
+the query and analyzes each distinct path once per invocation. Silent and
+unreadable candidate files produce warnings on stderr. A failed query or
+missing input path stops the search.
 
 ## Use the library
 
@@ -66,6 +104,36 @@ The reader consumes the first `data` chunk following `fmt ` in a little-endian
 RIFF/WAVE file. It accepts unsigned 8-bit PCM, signed 16/24/32-bit PCM and
 32-bit IEEE float, including their extensible formats. Compressed audio and
 RF64 require a separate decoder that supplies PCM.
+
+For repeated searches, store the fixed-size `TrackFeatures` returned by
+`report.features()` in a `BTreeMap` keyed by track ID. Call
+`find_similar(&tracks, &query_id, 5, SimilarityWeights::default())` to rank
+other tracks without decoding them again. Compare two summaries directly
+with `TrackFeatures::similarity`. See the [API example](src/similarity.rs).
+
+## Track metrics
+
+The eight [Sonorill metrics](src/metrics.rs) describe sound on a 0–1 scale.
+These heuristics make no prediction about quality, preference or genre.
+
+| Field under `metrics` | Calculation |
+| --- | --- |
+| `energy` | 35% RMS/peak, 35% attack activity, 20% BPM/240 (zero if unknown), 10% brightness |
+| `brightness` | Log-scaled spectral centroid, reaching 1 at 8 kHz |
+| `bass` | Power fraction below 250 Hz, including DC |
+| `density` | Mean of spectral band diversity and attack activity |
+| `rhythm` | Tempo confidence times the fraction of expected beats detected, capped at full coverage |
+| `dynamics` | Twice the duration-weighted standard deviation of block RMS, divided by the strongest block RMS |
+| `complexity` | 60% chroma diversity and 40% mean absolute change in relative block RMS |
+| `contrast` | Difference between the highest and lowest relative section levels |
+
+Diversity uses normalized Shannon entropy. Attack activity excludes the first
+attack and saturates at eight per second. Analysis retains one power sum per
+roughly 100 ms until the track ends. Blocks crossing a section boundary
+contribute in proportion to their overlap. JSON `level_contour` (Rust
+`report.metrics.level_contour`) gives the RMS of 16 equal sections in order,
+relative to the loudest. Tracks peaking at or below −60 dBFS have zero
+metrics and yield no search features.
 
 ## Read the report
 

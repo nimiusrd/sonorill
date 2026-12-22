@@ -1,3 +1,5 @@
+mod search;
+
 use sonorill::{Analyzer, BAND_EDGES_HZ, Error, PITCH_CLASSES, Report, analyze_wav};
 use std::env;
 use std::f64::consts::TAU;
@@ -7,8 +9,15 @@ use std::process::ExitCode;
 
 const USAGE: &str =
     "Usage: sonorill [--waveform] <FILE.wav | - | --demo | --demo-beats | --demo-key>
+       sonorill --similar [--limit N] [--weights LIST] QUERY.wav FILE_OR_DIR...
+       sonorill --demo-similar
 Analyze a WAV file or standard input (-) and write JSON to standard output.
 
+  --similar    Rank WAV files, searching directories recursively
+  --limit N    Return at most N matches (default 10)
+  --weights    Set relative weights, e.g. tempo=3,timbre=1 (others zero)
+               Defaults: timbre=30,harmony=20,tempo=15,rhythm=10,energy=10,structure=15
+  --demo-similar  Compare four synthetic tracks
   --waveform   Include up to 512 min/max pairs
   --demo       Analyze a synthetic 750 Hz tone with leading and trailing silence
   --demo-beats Analyze a 120 BPM click track with a 250 ms lead-in
@@ -29,6 +38,12 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), Error> {
     let mut args = env::args_os().skip(1).peekable();
+    if args.next_if(|a| a == "--similar").is_some() {
+        return search::run(args);
+    }
+    if args.len() == 1 && args.next_if(|a| a == "--demo-similar").is_some() {
+        return search::demo();
+    }
     let waveform = args.next_if(|a| a == "--waveform").is_some();
     let literal = args.next_if(|a| a == "--").is_some();
     let Some(input) = args.next().filter(|_| args.len() == 0) else {
@@ -158,6 +173,20 @@ fn write_report(out: &mut impl Write, r: &Report, waveform: bool) -> io::Result<
         None => writeln!(out, "  \"key\": null,")?,
     }
     writeln!(out, "  \"key_confidence\": {},", r.tonality.confidence)?;
+    let m = &r.metrics;
+    writeln!(out, "  \"metrics\": {{")?;
+    writeln!(out, "    \"energy\": {},", m.energy)?;
+    writeln!(out, "    \"brightness\": {},", m.brightness)?;
+    writeln!(out, "    \"bass\": {},", m.bass)?;
+    writeln!(out, "    \"density\": {},", m.density)?;
+    writeln!(out, "    \"rhythm\": {},", m.rhythm)?;
+    writeln!(out, "    \"dynamics\": {},", m.dynamics)?;
+    writeln!(out, "    \"complexity\": {},", m.complexity)?;
+    writeln!(out, "    \"contrast\": {}", m.contrast)?;
+    writeln!(out, "  }},")?;
+    write!(out, "  \"level_contour\": ")?;
+    array(out, m.level_contour.iter())?;
+    writeln!(out, ",")?;
     write!(out, "  \"silence_frames\": ")?;
     array(
         out,

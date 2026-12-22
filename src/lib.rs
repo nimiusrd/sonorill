@@ -1,4 +1,4 @@
-//! Streaming waveform, level, silence, rhythm, spectrum and tonality analysis.
+//! Streaming audio analysis, track metrics and similarity search.
 //!
 //! Feed interleaved PCM to [Analyzer] or pass a WAV stream to [analyze_wav].
 //!
@@ -15,19 +15,24 @@
 //! ```
 
 mod error;
+mod metrics;
 mod rhythm;
+mod similarity;
 mod spectrum;
 mod tonality;
 mod wav;
 mod waveform;
 
 pub use error::Error;
+pub use metrics::{Metrics, SECTIONS};
 pub use rhythm::Rhythm;
+pub use similarity::{Match, Similarity, SimilarityWeights, TrackFeatures, find_similar};
 pub use spectrum::{BAND_EDGES_HZ, FFT_SIZE, Spectrum};
 pub use tonality::{Key, Mode, PITCH_CLASSES, Tonality};
 pub use wav::analyze_wav;
 pub use waveform::{Envelope, Waveform};
 
+use metrics::Levels;
 use rhythm::RhythmAnalyzer;
 use spectrum::SpectralAnalyzer;
 use std::ops::Range;
@@ -57,6 +62,8 @@ pub struct Report {
     pub rhythm: Rhythm,
     /// Octave-folded pitch content and estimated global key.
     pub tonality: Tonality,
+    /// Relative musical attributes and level contour used for comparison.
+    pub metrics: Metrics,
 }
 
 impl Report {
@@ -94,6 +101,7 @@ pub struct Analyzer {
     waveform: Waveform,
     spectrum: SpectralAnalyzer,
     rhythm: RhythmAnalyzer,
+    levels: Levels,
 }
 
 impl Analyzer {
@@ -114,6 +122,7 @@ impl Analyzer {
             waveform: Waveform::new(),
             spectrum: SpectralAnalyzer::new(usize::from(channels), sample_rate),
             rhythm: RhythmAnalyzer::new(sample_rate, channels),
+            levels: Levels::new(sample_rate),
         })
     }
 
@@ -147,11 +156,15 @@ impl Analyzer {
     fn push_frame(&mut self, frame: &[f32]) {
         let mut min = frame[0];
         let mut max = frame[0];
+        let mut power = 0.0;
         for &sample in frame {
             min = min.min(sample);
             max = max.max(sample);
-            self.sum_squares += f64::from(sample).powi(2);
+            let square = f64::from(sample).powi(2);
+            self.sum_squares += square;
+            power += square;
         }
+        self.levels.push(power);
         let peak = min.abs().max(max.abs());
         self.peak = self.peak.max(peak);
         if peak <= SILENCE_PEAK {
@@ -184,8 +197,8 @@ impl Analyzer {
         }
         self.end_silence();
         let (spectrum, tonality) = self.spectrum.finish(self.frames);
-        let rhythm = self.rhythm.finish(&spectrum);
-        Ok(Report {
+        let (rhythm, attacks) = self.rhythm.finish(&spectrum);
+        let mut report = Report {
             sample_rate: self.sample_rate,
             channels: self.channels,
             frames: self.frames,
@@ -196,6 +209,9 @@ impl Analyzer {
             spectrum,
             rhythm,
             tonality,
-        })
+            metrics: Metrics::default(),
+        };
+        report.metrics = self.levels.finish(&report, attacks);
+        Ok(report)
     }
 }

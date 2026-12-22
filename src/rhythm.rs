@@ -113,20 +113,20 @@ impl RhythmAnalyzer {
         self.filled = 0;
     }
 
-    pub(crate) fn finish(mut self, spectrum: &Spectrum) -> Rhythm {
+    pub(crate) fn finish(mut self, spectrum: &Spectrum) -> (Rhythm, usize) {
         if self.filled > 0 {
             self.end_hop();
         }
         // Near DC or Nyquist the carrier itself can look like repeated
         // attacks in a short energy envelope.
         let nyquist = f64::from(self.rate) / 2.0;
-        if self.onsets.len() < MIN_BEATS
+        if self.onsets.is_empty()
             || self.rate < 100
             || spectrum
                 .centroid_hz
                 .is_none_or(|hz| hz < 10.0 || nyquist - hz < 10.0)
         {
-            return Rhythm::default();
+            return (Rhythm::default(), 0);
         }
 
         // Scale by the 90th percentile and compress dynamics so a softer
@@ -139,10 +139,11 @@ impl RhythmAnalyzer {
             onset.strength >= 0.16
         });
 
-        let Some((period, confidence)) = estimate_period(&self.onsets, self.rate) else {
-            return Rhythm::default();
-        };
-        track_beats(&self.onsets, self.rate, period, confidence)
+        // Even aperiodic attacks contribute to activity and density.
+        let rhythm = estimate_period(&self.onsets, self.rate)
+            .map(|(period, confidence)| track_beats(&self.onsets, self.rate, period, confidence))
+            .unwrap_or_default();
+        (rhythm, self.onsets.len())
     }
 }
 

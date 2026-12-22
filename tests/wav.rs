@@ -1,4 +1,5 @@
 use sonorill::{Analyzer, Error, analyze_wav};
+use std::fs;
 use std::io::{BufReader, Write};
 use std::process::{Command, Stdio};
 
@@ -205,6 +206,9 @@ fn cli_reads_pipes_and_writes_finite_json_values() {
     assert!(json.contains("\"dominant_hz\": null,"));
     assert!(json.contains("\"key\": null,"));
     assert!(json.contains("\"key_confidence\": 0,"));
+    assert!(json.contains("\"metrics\": {"));
+    assert!(json.contains("\"energy\": 0,"));
+    assert!(json.contains("\"level_contour\": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]"));
     assert!(json.contains("\"waveform\": [[0, 0]],"));
     let invalid = pipe(b"invalid wav");
     assert!(!invalid.status.success());
@@ -223,4 +227,76 @@ fn cli_demo_reports_the_reference_tone() {
     assert!(json.contains("\"dominant_hz\": 750,"));
     assert!(json.contains("\"silence_frames\": [[0, 12000], [60000, 72000]],"));
     assert!(!json.contains("\"waveform\""));
+}
+
+#[test]
+fn cli_search_recurses_deduplicates_and_skips_unusable_candidates() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("sonorill-{}-{nonce}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let album = root.join("album");
+    fs::create_dir(&album).unwrap();
+    let query = root.join("query.wav");
+    let copy = album.join("同じ 音.WAV");
+    let silent = root.join("silent.wav");
+    let fmt = format(1, 1, 8);
+    fs::write(&query, wav(&fmt, &[192; 4410])).unwrap();
+    fs::copy(&query, &copy).unwrap();
+    fs::write(&silent, wav(&fmt, &[128; 4410])).unwrap();
+    fs::write(root.join("broken.wav"), b"broken").unwrap();
+    fs::write(root.join("other.txt"), b"ignored").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&root, album.join("loop")).unwrap();
+
+    let search = |options: &[&str], seed: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_sonorill"))
+            .arg("--similar")
+            .args(options)
+            .arg(seed)
+            .arg(&root)
+            .arg(&copy)
+            .output()
+            .unwrap()
+    };
+    let result = search(&[], &query);
+    let missing = search(&["--weights", "tempo=1"], &query);
+    let quiet = search(&[], &silent);
+    fs::remove_dir_all(&root).unwrap();
+    assert!(result.status.success());
+    let json = String::from_utf8(result.stdout).unwrap();
+    assert_eq!(json.matches("\"path\"").count(), 1);
+    assert!(json.contains("同じ 音.WAV"));
+    assert!(json.contains("\"score\": 1,"));
+    assert!(json.contains("\"tempo\": null"));
+    let warnings = String::from_utf8(result.stderr).unwrap();
+    assert!(warnings.contains("broken.wav") && warnings.contains("silent.wav"));
+    assert!(!warnings.contains("other.txt"));
+    assert!(
+        missing.status.success()
+            && !String::from_utf8(missing.stdout)
+                .unwrap()
+                .contains("\"path\"")
+    );
+    assert!(!quiet.status.success() && quiet.stdout.is_empty());
+}
+
+#[test]
+fn cli_rejects_invalid_search_options_before_reading_files() {
+    for (option, value, reason) in [
+        ("--limit", "0", "positive limit"),
+        ("--weights", "bass=2", "unknown weight"),
+        ("--weights", "tempo=0", "positive"),
+        ("--weights", "tempo=2,tempo=1", "duplicate"),
+        ("--weights", "energy=-1", "0 to 65535"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_sonorill"))
+            .args(["--similar", option, value, "query.wav", "album"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(String::from_utf8(out.stderr).unwrap().contains(reason));
+    }
 }
