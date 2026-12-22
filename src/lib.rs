@@ -1,4 +1,4 @@
-//! Streaming waveform, level, silence, rhythm and frequency analysis.
+//! Streaming waveform, level, silence, rhythm, spectrum and tonality analysis.
 //!
 //! Feed interleaved PCM to [Analyzer] or pass a WAV stream to [analyze_wav].
 //!
@@ -17,12 +17,14 @@
 mod error;
 mod rhythm;
 mod spectrum;
+mod tonality;
 mod wav;
 mod waveform;
 
 pub use error::Error;
 pub use rhythm::Rhythm;
 pub use spectrum::{BAND_EDGES_HZ, FFT_SIZE, Spectrum};
+pub use tonality::{Key, Mode, PITCH_CLASSES, Tonality};
 pub use wav::analyze_wav;
 pub use waveform::{Envelope, Waveform};
 
@@ -53,6 +55,8 @@ pub struct Report {
     pub spectrum: Spectrum,
     /// Representative tempo and detected beat positions.
     pub rhythm: Rhythm,
+    /// Octave-folded pitch content and estimated global key.
+    pub tonality: Tonality,
 }
 
 impl Report {
@@ -108,7 +112,7 @@ impl Analyzer {
             quiet_since: None,
             silence: Vec::new(),
             waveform: Waveform::new(),
-            spectrum: SpectralAnalyzer::new(usize::from(channels)),
+            spectrum: SpectralAnalyzer::new(usize::from(channels), sample_rate),
             rhythm: RhythmAnalyzer::new(sample_rate, channels),
         })
     }
@@ -179,7 +183,7 @@ impl Analyzer {
             return Err(Error::EmptyInput);
         }
         self.end_silence();
-        let spectrum = self.spectrum.finish(self.sample_rate);
+        let (spectrum, tonality) = self.spectrum.finish(self.frames);
         let rhythm = self.rhythm.finish(&spectrum);
         Ok(Report {
             sample_rate: self.sample_rate,
@@ -191,6 +195,7 @@ impl Analyzer {
             waveform: self.waveform,
             spectrum,
             rhythm,
+            tonality,
         })
     }
 }

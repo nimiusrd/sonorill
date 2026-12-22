@@ -1,3 +1,4 @@
+use crate::tonality::{ChromaAccumulator, Tonality};
 use std::f64::consts::{PI, TAU};
 
 /// Number of frames per transform. Bin spacing is sample_rate / FFT_SIZE Hz.
@@ -73,21 +74,103 @@ impl Fft {
         }
         &self.values
     }
+
+    fn add_power(&mut self, input: impl Iterator<Item = f64>, power: &mut [f64]) {
+        let nyquist = power.len() - 1;
+        for (k, (sum, bin)) in power.iter_mut().zip(self.transform(input)).enumerate() {
+            // DC and Nyquist have no negative-frequency partner.
+            let weight = if k == 0 || k == nyquist { 1.0 } else { 2.0 };
+            *sum += weight * (bin.re * bin.re + bin.im * bin.im);
+        }
+    }
+}
+
+// Give low notes more bins at high input rates. Decimate only the chroma
+// path, reusing the full-rate overlap as filter history and the same FFT.
+struct PitchWindow {
+    stride: usize,
+    kernel: Vec<f64>,
+    samples: Vec<f64>,
+}
+
+impl PitchWindow {
+    fn new(rate: u32, channels: usize) -> Option<Self> {
+        // A power of two divides HOP exactly. Keep at least 11,025 Hz
+        // after decimation so the chroma band has room for a transition.
+        let stride = 1usize << (rate / 11_025).clamp(1, 32).ilog2();
+        if stride == 1 {
+            return None;
+        }
+        let radius = 6 * stride;
+        // Hann-windowed sinc with cutoff at the new Nyquist frequency.
+        let kernel = (0..=2 * radius)
+            .map(|i| {
+                let x = PI * i.abs_diff(radius) as f64 / stride as f64;
+                let sinc = if x == 0.0 { 1.0 } else { x.sin() / x };
+                sinc * (0.5 + 0.5 * (x / 6.0).cos()) / stride as f64
+            })
+            .collect();
+        let mut samples = Vec::with_capacity(FFT_SIZE * channels);
+        samples.resize(HOP * channels, 0.0);
+        Some(Self {
+            stride,
+            kernel,
+            samples,
+        })
+    }
+
+    fn append_hop(&mut self, input: &[f32], channels: usize) {
+        // Take the middle half of each overlapping window exactly once.
+        // Both sides have enough real or padded frames for the entire FIR.
+        let first = HOP / 2 - self.kernel.len() / 2;
+        for start in (first..first + HOP).step_by(self.stride) {
+            let frames = input[start * channels..].chunks_exact(channels);
+            for ch in 0..channels {
+                let sample = frames
+                    .clone()
+                    .zip(&self.kernel)
+                    .map(|(frame, weight)| f64::from(frame[ch]) * weight)
+                    .sum::<f64>();
+                self.samples.push(sample);
+            }
+        }
+    }
+
+    fn analyze(&mut self, fft: &mut Fft, channels: usize, window: &[f64], power: &mut [f64]) {
+        let len = self.samples.len();
+        self.samples.resize(FFT_SIZE * channels, 0.0);
+        power.fill(0.0);
+        for ch in 0..channels {
+            let input = self
+                .samples
+                .chunks_exact(channels)
+                .zip(window)
+                .map(|(frame, w)| frame[ch] * w);
+            fft.add_power(input, power);
+        }
+        self.samples.copy_within(HOP * channels.., 0);
+        self.samples.truncate(len.saturating_sub(HOP * channels));
+    }
 }
 
 pub(crate) struct SpectralAnalyzer {
     channels: usize,
+    rate: u32,
     input: Vec<f32>,
     filled: usize,
     window: Vec<f64>,
     fft: Fft,
     power: Vec<f64>,
+    window_power: Vec<f64>,
+    pitch_window: Option<PitchWindow>,
+    chroma: ChromaAccumulator,
 }
 
 impl SpectralAnalyzer {
-    pub(crate) fn new(channels: usize) -> Self {
+    pub(crate) fn new(channels: usize, rate: u32) -> Self {
         Self {
             channels,
+            rate,
             input: vec![0.0; FFT_SIZE * channels],
             filled: HOP, // left zero padding for the first half-window
             // Adjacent squared sine windows sum to one, even at hop boundaries.
@@ -96,6 +179,9 @@ impl SpectralAnalyzer {
                 .collect(),
             fft: Fft::new(FFT_SIZE),
             power: vec![0.0; FFT_SIZE / 2 + 1],
+            window_power: vec![0.0; FFT_SIZE / 2 + 1],
+            pitch_window: PitchWindow::new(rate, channels),
+            chroma: ChromaAccumulator::default(),
         }
     }
 
@@ -109,6 +195,13 @@ impl SpectralAnalyzer {
     }
 
     fn analyze_window(&mut self) {
+        // At low rates, the same transform serves both summaries.
+        let power = if self.pitch_window.is_some() {
+            &mut self.power
+        } else {
+            self.window_power.fill(0.0);
+            &mut self.window_power
+        };
         // Combine powers, so opposite-polarity stereo cannot cancel out.
         for ch in 0..self.channels {
             let input = self
@@ -116,25 +209,50 @@ impl SpectralAnalyzer {
                 .chunks_exact(self.channels)
                 .zip(&self.window)
                 .map(|(frame, w)| f64::from(frame[ch]) * w);
-            let bins = self.fft.transform(input);
-            for (k, (power, bin)) in self.power.iter_mut().zip(bins).enumerate() {
-                // DC and Nyquist have no negative-frequency partner.
-                let weight = if k == 0 || k == FFT_SIZE / 2 {
-                    1.0
-                } else {
-                    2.0
-                };
-                *power += weight * (bin.re * bin.re + bin.im * bin.im);
+            self.fft.add_power(input, power);
+        }
+        if let Some(pitch) = &mut self.pitch_window {
+            pitch.append_hop(&self.input, self.channels);
+            if pitch.samples.len() == FFT_SIZE * self.channels {
+                self.analyze_pitch_window();
             }
+        } else {
+            for (sum, power) in self.power.iter_mut().zip(&self.window_power) {
+                *sum += power;
+            }
+            self.chroma
+                .add_window(&self.window_power, f64::from(self.rate) / FFT_SIZE as f64);
         }
         self.input.copy_within(HOP * self.channels.., 0);
         self.filled = self.filled.saturating_sub(HOP);
     }
 
-    pub(crate) fn finish(mut self, rate: u32) -> Spectrum {
+    fn analyze_pitch_window(&mut self) {
+        if let Some(pitch) = &mut self.pitch_window {
+            pitch.analyze(
+                &mut self.fft,
+                self.channels,
+                &self.window,
+                &mut self.window_power,
+            );
+            self.chroma.add_window(
+                &self.window_power,
+                f64::from(self.rate) / (FFT_SIZE * pitch.stride) as f64,
+            );
+        }
+    }
+
+    pub(crate) fn finish(mut self, frames: u64) -> (Spectrum, Tonality) {
         while self.filled > 0 {
             self.input[self.filled * self.channels..].fill(0.0);
             self.analyze_window();
+        }
+        while self
+            .pitch_window
+            .as_ref()
+            .is_some_and(|p| !p.samples.is_empty())
+        {
+            self.analyze_pitch_window();
         }
         let mut result = Spectrum {
             dominant_hz: None,
@@ -142,13 +260,16 @@ impl SpectralAnalyzer {
             band_power: [0.0; BAND_EDGES_HZ.len()],
         };
         let total: f64 = self.power.iter().sum();
+        // The decimated FFT covers the same duration with fewer samples.
+        let stride = self.pitch_window.as_ref().map_or(1, |p| p.stride);
+        let tonality = self.chroma.finish(frames, self.rate, total / stride as f64);
         if total == 0.0 {
-            return result;
+            return (result, tonality);
         }
         let mut max = 0.0;
         let mut centroid = 0.0;
         for (k, power) in self.power.into_iter().enumerate() {
-            let hz = k as f64 * f64::from(rate) / FFT_SIZE as f64;
+            let hz = k as f64 * f64::from(self.rate) / FFT_SIZE as f64;
             let band = BAND_EDGES_HZ.partition_point(|&edge| f64::from(edge) <= hz) - 1;
             result.band_power[band] += power / total;
             centroid += hz * (power / total);
@@ -158,7 +279,7 @@ impl SpectralAnalyzer {
             }
         }
         result.centroid_hz = Some(centroid);
-        result
+        (result, tonality)
     }
 }
 

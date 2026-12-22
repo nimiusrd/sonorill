@@ -2,8 +2,8 @@
 
 [日本語](README.ja.md)
 
-Sonorill estimates tempo, locates beats, measures levels, finds quiet passages,
-builds a waveform preview and summarizes the spectrum. The Rust library and CLI
+Sonorill estimates tempo and key, locates beats, measures levels, finds quiet
+passages and summarizes waveform, spectrum and chroma. The Rust library and CLI
 use only the standard library. The build and tests have no third-party dependencies.
 
 ## Try it
@@ -21,6 +21,9 @@ and `silence_frames` of `[[0, 12000], [60000, 72000]]`. No audio device is used.
 To test beat detection, run `target/release/sonorill --demo-beats`. The first
 of twelve clicks is at frame 12,000 (0.25 s at 48 kHz). Each subsequent click
 is 24,000 frames later, giving 120 BPM. The steady tone above has no tempo.
+
+Run `target/release/sonorill --demo-key` to analyze a C–F–G–C progression.
+Look for `"key": "C major"` and the strongest chroma values at C and G.
 
 Run the same executable on a WAV file or a pipe. The CLI writes one JSON object
 to stdout and reports errors on stderr with a nonzero exit code.
@@ -78,6 +81,9 @@ incomplete final frames and non-finite samples.
 | `bpm` | One representative tempo in the range 40–240 BPM, or `null` if no stable pulse is found. |
 | `tempo_confidence` | Periodicity score from 0 to 1. Higher values indicate stronger repetition. The score is zero without a tempo. |
 | `beat_frames` | Ordered, zero-based frame indices. Divide by `sample_rate` for seconds. Empty without a tempo. |
+| `chroma_labels`, `chroma` | Twelve pitch classes in ascending semitones from C, and their relative strengths across octaves. The strengths sum to one, or are all zero without pitched content. |
+| `key` | Global tonic and mode, such as `F# minor`, or `null` for insufficient or ambiguous evidence. Accidentals use sharps. |
+| `key_confidence` | A score between 0 and 1 based on the strongest profile match and its lead over the runner-up. Zero without a key. |
 | `silence_frames` | Half-open ranges `[start, end)` lasting at least 100 ms where every channel stays at or below −60 dBFS. Divide indices by the sample rate for seconds. |
 | `waveform`, `frames_per_bin` | With `--waveform`, up to 512 ordered `[min, max]` pairs across channels. The last bin may be shorter. Always available in the library. |
 | `dominant_hz`, `centroid_hz` | Strongest bin center (including DC) and power-weighted mean frequency. Both are `null` for zero power. |
@@ -108,6 +114,25 @@ The PCM buffer scales with channel count. The waveform merges neighboring
 bins as needed. Memory for silence ranges, candidate attacks and detected
 beats scales with the number of events. Run analysis on a worker if playback
 has a real-time deadline.
+
+## Chroma and key
+
+In Rust, `report.tonality.chroma` follows `sonorill::PITCH_CLASSES` order.
+`report.tonality.key` is an `Option<Key>` with a tonic and a `Mode` (major or
+minor). The corresponding score is `report.tonality.confidence`.
+
+The [chroma extractor](src/tonality.rs) interpolates spectral peaks between
+FFT bins and groups notes from A1 through A7 by pitch class, using equal
+temperament with A4 at 440 Hz. At input rates of 22,050 Hz or higher, a
+low-pass filter and decimation improve low-note resolution for chroma.
+The spectrum and beat detector still use the original sample rate.
+
+The estimator compares the normalized track chroma with
+[major and minor key profiles](https://rnhart.net/articles/key-finding/)
+rotated through all 12 tonics. It needs at least 200 ms of audio, three
+prominent pitch classes and a clear best match. A single sine wave can have
+strong chroma and no key. The score is a heuristic. Relative keys can be
+hard to distinguish, and a single estimate cannot describe key changes.
 
 ## Development
 

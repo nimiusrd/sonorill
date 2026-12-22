@@ -173,6 +173,28 @@ fn wav_and_cli_keep_the_original_beat_frame_numbers() {
 }
 
 #[test]
+fn wav_and_cli_recognize_an_a_minor_triad() {
+    let notes = [220.0, 261.6256, 329.6276];
+    let data: Vec<u8> = (0..22_050)
+        .flat_map(|i| {
+            let phase = std::f64::consts::TAU * f64::from(i) / 44_100.0;
+            let sum = notes.iter().map(|hz| (phase * hz).sin()).sum::<f64>();
+            ((sum * 8_000.0) as i16).to_le_bytes()
+        })
+        .collect();
+    let bytes = wav(&format(1, 1, 16), &data);
+    let report = analyze_wav(&bytes[..]).unwrap();
+    assert_eq!(report.tonality.key.unwrap().to_string(), "A minor");
+    let output = pipe(&bytes);
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("\"key\": \"A minor\"")
+    );
+}
+
+#[test]
 fn cli_reads_pipes_and_writes_finite_json_values() {
     let output = pipe(&wav(&format(1, 1, 8), &[128]));
     assert!(output.status.success());
@@ -181,6 +203,8 @@ fn cli_reads_pipes_and_writes_finite_json_values() {
     assert!(json.contains("\"frames\": 1,"));
     assert!(json.contains("\"peak_dbfs\": null,"));
     assert!(json.contains("\"dominant_hz\": null,"));
+    assert!(json.contains("\"key\": null,"));
+    assert!(json.contains("\"key_confidence\": 0,"));
     assert!(json.contains("\"waveform\": [[0, 0]],"));
     let invalid = pipe(b"invalid wav");
     assert!(!invalid.status.success());

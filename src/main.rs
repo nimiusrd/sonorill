@@ -1,16 +1,18 @@
-use sonorill::{Analyzer, BAND_EDGES_HZ, Error, Report, analyze_wav};
+use sonorill::{Analyzer, BAND_EDGES_HZ, Error, PITCH_CLASSES, Report, analyze_wav};
 use std::env;
 use std::f64::consts::TAU;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Write};
 use std::process::ExitCode;
 
-const USAGE: &str = "Usage: sonorill [--waveform] <FILE.wav | - | --demo | --demo-beats>
+const USAGE: &str =
+    "Usage: sonorill [--waveform] <FILE.wav | - | --demo | --demo-beats | --demo-key>
 Analyze a WAV file or standard input (-) and write JSON to standard output.
 
   --waveform   Include up to 512 min/max pairs
   --demo       Analyze a synthetic 750 Hz tone with leading and trailing silence
   --demo-beats Analyze a 120 BPM click track with a 250 ms lead-in
+  --demo-key   Analyze a C major chord progression (C, F, G, C)
   -h, --help   Show this help
   -V, --version  Show the version";
 
@@ -45,6 +47,7 @@ fn run() -> Result<(), Error> {
         }
         Some("--demo") => demo()?,
         Some("--demo-beats") => demo_beats()?,
+        Some("--demo-key") => demo_key()?,
         Some("-") => analyze_wav(io::stdin().lock())?,
         Some(arg) if arg.starts_with('-') => {
             return Err(
@@ -92,6 +95,25 @@ fn demo_beats() -> Result<Report, Error> {
     analyzer.finish()
 }
 
+fn demo_key() -> Result<Report, Error> {
+    let mut analyzer = Analyzer::new(48_000, 1)?;
+    let mut chord = vec![0.0; 24_000];
+    for root in [60, 65, 67, 60] {
+        let frequencies = [root, root + 4, root + 7]
+            .map(|note| 440.0 * 2.0_f64.powf(f64::from(note - 69) / 12.0));
+        for (i, sample) in chord.iter_mut().enumerate() {
+            let t = i as f64 / 48_000.0;
+            *sample = (frequencies
+                .iter()
+                .map(|hz| (TAU * hz * t).sin())
+                .sum::<f64>()
+                / 3.0) as f32;
+        }
+        analyzer.process(&chord)?;
+    }
+    analyzer.finish()
+}
+
 fn number(value: Option<f64>) -> String {
     value.map_or_else(|| "null".into(), |v| v.to_string())
 }
@@ -110,7 +132,7 @@ fn array(
     write!(out, "]")
 }
 
-// Fixed keys and finite numbers only. No file names or user text enter the JSON.
+// All strings are built from fixed labels. No file names or user text enter the JSON.
 fn write_report(out: &mut impl Write, r: &Report, waveform: bool) -> io::Result<()> {
     writeln!(out, "{{")?;
     writeln!(out, "  \"sample_rate\": {},", r.sample_rate)?;
@@ -126,6 +148,16 @@ fn write_report(out: &mut impl Write, r: &Report, waveform: bool) -> io::Result<
     write!(out, "  \"beat_frames\": ")?;
     array(out, r.rhythm.beat_frames.iter())?;
     writeln!(out, ",")?;
+    write!(out, "  \"chroma_labels\": ")?;
+    array(out, PITCH_CLASSES.iter().map(|name| format!("\"{name}\"")))?;
+    write!(out, ",\n  \"chroma\": ")?;
+    array(out, r.tonality.chroma.iter())?;
+    writeln!(out, ",")?;
+    match r.tonality.key {
+        Some(key) => writeln!(out, "  \"key\": \"{key}\",")?,
+        None => writeln!(out, "  \"key\": null,")?,
+    }
+    writeln!(out, "  \"key_confidence\": {},", r.tonality.confidence)?;
     write!(out, "  \"silence_frames\": ")?;
     array(
         out,
