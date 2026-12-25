@@ -141,3 +141,53 @@ fn key_demo_exposes_labeled_chroma_and_a_readable_key() {
     assert!(json.contains("\"chroma\": ["));
     assert!(json.contains("\"key_confidence\": "));
 }
+
+fn with_overtones(notes: &[(u8, f64)], tuning: f64) -> Vec<f32> {
+    (0..5_512)
+        .map(|i| {
+            let t = TAU * f64::from(i) / 11_025.0;
+            let mut sample = 0.0;
+            for &(note, gain) in notes {
+                let angle = t * pitch(note) * tuning / 440.0;
+                for (k, level) in [1.0, 0.75, 0.65, 0.5, 0.5].into_iter().enumerate() {
+                    sample += gain * level * (angle * (k + 1) as f64).sin();
+                }
+            }
+            (sample / 12.0) as f32
+        })
+        .collect()
+}
+
+#[test]
+fn harmonics_of_one_note_cannot_supply_a_major_triad() {
+    for note in [45, 48, 55, 62] {
+        let t = analyze(11_025, &with_overtones(&[(note, 1.0)], 440.0));
+        assert!(t.chroma[note as usize % 12] > 0.9, "{t:?}");
+        assert!(t.key.is_none());
+    }
+}
+
+#[test]
+fn a_quiet_third_and_a_wide_fifth_survive_harmonic_filtering() {
+    for (third, mode) in [(4, Mode::Major), (3, Mode::Minor)] {
+        let notes = [(48, 1.0), (48 + third, 0.5), (55, 1.0)];
+        for tuning in [435.0, 440.0, 445.0] {
+            let t = analyze(11_025, &with_overtones(&notes, tuning));
+            assert_eq!(t.key, Some(Key { tonic: "C", mode }), "{t:?}");
+        }
+        // The twelfth is close to the third harmonic, but here it is a
+        // separate note at full strength.
+        let wide = [48, 48 + third, 67].map(pitch);
+        let t = analyze(11_025, &tones(11_025, &wide, 5_512));
+        assert!(t.chroma[7] > 0.25, "{t:?}");
+        assert_eq!(t.key, Some(Key { tonic: "C", mode }), "{t:?}");
+    }
+}
+
+#[test]
+fn an_augmented_triad_with_unequal_levels_remains_ambiguous() {
+    let samples = with_overtones(&[(48, 1.0), (52, 0.5), (56, 1.0)], 440.0);
+    let t = analyze(11_025, &samples);
+    assert!(t.key.is_none(), "{t:?}");
+    assert!(t.chroma[0] + t.chroma[4] + t.chroma[8] > 0.95);
+}

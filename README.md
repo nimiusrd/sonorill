@@ -197,12 +197,18 @@ temperament with A4 at 440 Hz. At input rates of 22,050 Hz or higher, a
 low-pass filter and decimation improve low-note resolution for chroma.
 The full-band spectrum uses the original sample rate.
 
-The estimator compares the normalized track chroma with
-[major and minor key profiles](https://rnhart.net/articles/key-finding/)
-rotated through all 12 tonics. It needs at least 200 ms of audio, three
-prominent pitch classes and a clear best match. A single sine wave can have
-strong chroma and no key. The score is a heuristic. Relative keys can be
-hard to distinguish, and a single estimate cannot describe key changes.
+Each window gives less weight to likely overtones and to frequencies close
+to the boundary between two notes. Compressing the window level keeps a
+single loud attack from dominating the chroma.
+
+For key estimation, a pitch class gains extra support when its third or
+fifth sounds at the same time. The estimator correlates these strengths
+with [major and minor templates](src/tonality.rs) rotated through 12 tonics.
+It needs at least 200 ms of audio and a clear best match. If exactly three
+pitch classes stand out, they must form a major or minor triad. A single
+sine wave can have strong chroma and no key. The score is a heuristic.
+Relative keys can be hard to distinguish, and a single estimate cannot
+describe key changes.
 
 ## Development
 

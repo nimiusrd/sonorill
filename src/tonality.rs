@@ -51,7 +51,9 @@ pub struct Tonality {
 #[derive(Default)]
 pub(crate) struct ChromaAccumulator {
     weights: [f64; 12],
+    roots: [f64; 12],
     peak_power: f64,
+    peaks: Vec<(f64, f64)>,
 }
 
 impl ChromaAccumulator {
@@ -64,6 +66,8 @@ impl ChromaAccumulator {
         // where the input starts or ends partway through a window.
         let strongest = power.iter().copied().fold(0.0, f64::max);
         let threshold = (total * 0.01).max(strongest * 0.04);
+        // Keep at most 100 peaks per window, in ascending frequency order.
+        self.peaks.clear();
         let mut folded = [0.0; 12];
         for (i, triple) in power.windows(3).enumerate() {
             let [left, center, right] = [triple[0], triple[1], triple[2]];
@@ -76,18 +80,39 @@ impl ChromaAccumulator {
             let offset = 1.5 * (r - l) / (l + 2.0 * c + r);
             let hz = (i as f64 + 1.0 + offset) * bin_hz;
             // Include the full half-semitone on either side of A1 and A7.
-            let midi = (69.0 + 12.0 * (hz / 440.0).log2()).round();
-            if !(33.0..=105.0).contains(&midi) {
+            let midi = 69.0 + 12.0 * (hz / 440.0).log2();
+            let note = midi.round();
+            if !(33.0..=105.0).contains(&note) {
                 continue;
             }
-            let pitch = midi as usize % 12;
+            // A weaker peak near an integer multiple of a lower one can
+            // introduce a false fifth or third. Octaves already fold together.
+            let energy = left + center + right;
+            let overtone = self.peaks.iter().any(|&(fundamental, power)| {
+                let ratio = (hz / fundamental).round() as u32;
+                (3..=12).contains(&ratio)
+                    && !ratio.is_power_of_two()
+                    && power >= 1.2 * energy
+                    && (hz - f64::from(ratio) * fundamental).abs() < (0.012 * hz).max(1.5)
+            });
+            self.peaks.push((hz, energy));
             self.peak_power += center;
-            folded[pitch] += left + center + right;
+
+            // Downweight uncertain assignments near semitone boundaries.
+            let tuning = 1.0 - 4.0 * (midi - note).powi(2);
+            let weight = if overtone { 0.02 } else { 1.0 };
+            folded[note as usize % 12] += energy / total * tuning * weight;
         }
-        // Compress once per class. Neighboring peaks or octave doublings
-        // should not each get a separate vote at full strength.
-        for (weight, energy) in self.weights.iter_mut().zip(folded) {
-            *weight += energy.sqrt();
+        // Compress the overall level more than the balance within a chord.
+        let level = total.sqrt().sqrt().sqrt();
+        for (i, energy) in folded.iter().enumerate() {
+            let strength = level * energy.powf(0.75);
+            self.weights[i] += strength;
+            // Co-occurring thirds and fifths give extra support to a possible
+            // chord root in key estimation, without changing reported chroma.
+            let third = folded[(i + 3) % 12] + folded[(i + 4) % 12];
+            let fifth = folded[(i + 7) % 12];
+            self.roots[i] += strength * (1.0 + (fifth + 0.6 * third).sqrt().sqrt());
         }
     }
 
@@ -106,7 +131,7 @@ impl ChromaAccumulator {
         if frames < u64::from(rate).div_ceil(5) {
             return result;
         }
-        if let Some((key, confidence)) = estimate_key(&chroma) {
+        if let Some((key, confidence)) = estimate_key(&chroma, &self.roots) {
             result.key = Some(key);
             result.confidence = confidence;
         }
@@ -114,14 +139,10 @@ impl ChromaAccumulator {
     }
 }
 
-// Krumhansl–Kessler key profiles, indexed by distance from the tonic.
-// Data and correlation method: https://rnhart.net/articles/key-finding/
-const MAJOR: [f64; 12] = [
-    6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88,
-];
-const MINOR: [f64; 12] = [
-    6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17,
-];
+// Diatonic templates indexed by semitones from the tonic. Emphasize
+// the tonic triad and admit both the natural and raised minor seventh.
+const MAJOR: [f64; 12] = [4.0, 0.0, 2.0, 0.0, 3.0, 2.0, 0.0, 3.0, 0.0, 2.0, 0.0, 1.5];
+const MINOR: [f64; 12] = [4.0, 0.0, 2.0, 3.0, 0.0, 2.0, 0.0, 3.0, 2.0, 0.0, 1.5, 1.0];
 
 fn centered(values: &[f64; 12]) -> ([f64; 12], f64) {
     let mean = values.iter().sum::<f64>() / 12.0;
@@ -130,22 +151,36 @@ fn centered(values: &[f64; 12]) -> ([f64; 12], f64) {
     (deviations, norm)
 }
 
-fn estimate_key(chroma: &[f64; 12]) -> Option<(Key, f64)> {
+fn estimate_key(chroma: &[f64; 12], roots: &[f64; 12]) -> Option<(Key, f64)> {
     // Reject isolated notes, dyads and near-uniform distributions before
     // correlation, which would otherwise amplify tiny deviations.
-    let (values, norm) = centered(chroma);
+    let (_, spread) = centered(chroma);
     let strongest = chroma.iter().copied().fold(0.0, f64::max);
-    let minimum = (strongest * 0.15).max(0.05);
-    if norm < 0.08 || chroma.iter().filter(|&&x| x >= minimum).count() < 3 {
+    let minimum = (strongest * 0.10).max(0.05);
+    let prominent = chroma.iter().filter(|&&x| x >= minimum).count();
+    if spread < 0.08 || prominent < 3 {
         return None;
     }
 
+    let (values, norm) = centered(&roots.map(f64::sqrt));
+    if norm == 0.0 {
+        return None;
+    }
     let mut winner = None;
     let mut best = -1.0;
     let mut second = -1.0;
-    for (mode, profile) in [(Mode::Major, MAJOR), (Mode::Minor, MINOR)] {
+    for (mode, profile, third) in [(Mode::Major, MAJOR, 4), (Mode::Minor, MINOR, 3)] {
         let (template, length) = centered(&profile);
         for (root, tonic) in PITCH_CLASSES.iter().enumerate() {
+            // Three prominent notes must support a complete tonic triad.
+            // An augmented chord, for instance, has no unique root.
+            if prominent == 3
+                && [0, third, 7]
+                    .into_iter()
+                    .any(|i| chroma[(root + i) % 12] < minimum)
+            {
+                continue;
+            }
             let correlation = template
                 .iter()
                 .enumerate()
@@ -162,7 +197,7 @@ fn estimate_key(chroma: &[f64; 12]) -> Option<(Key, f64)> {
         }
     }
     let margin = best - second;
-    if best < 0.55 || margin < 0.025 {
+    if best < 0.5 || margin < 0.015 {
         return None;
     }
     // Discount close calls until the top two fits differ by 0.2.
