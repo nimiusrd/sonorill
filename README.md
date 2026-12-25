@@ -198,8 +198,14 @@ attack intervals over up to eight beats, then follows shifts in beat phase.
 Only observed attacks can become beats. A missing hit or a long rest can
 leave a gap in the list.
 
-At least four aligned attacks are required. Very quiet or unmetered audio may
-yield no estimate. The score measures repetition and has no probability
+At least four aligned attacks are required. On short clips, longer intervals
+have fewer opportunities to repeat. The tracker compensates for this effect
+and gives less emphasis to the first attack, since a cut can start between
+beats. Two seconds may contain too few beats. In the [recording benchmark](evaluation/README.md)
+tempo estimates were more accurate on full performances.
+
+Very quiet or unmetered audio may yield no estimate. The score measures
+repetition and has no probability
 interpretation. Strong subdivisions can double the estimate, and prominent
 accents can halve it. For music that changes tempo, the report describes one
 prevailing pulse and may omit sections that do not follow it.

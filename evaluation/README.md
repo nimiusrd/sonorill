@@ -2,7 +2,7 @@
 
 [日本語](README.ja.md)
 
-We compared `567ef8c` and `2ef215a` on the same 360 microphone recordings from
+We compared `567ef8c` and `37513e0` on the same 360 microphone recordings from
 [GuitarSet 1.1.0](https://zenodo.org/records/3371780). The results describe
 acoustic guitar performances. They provide limited evidence about other
 instrumentation or a listener's personal preferences.
@@ -14,14 +14,14 @@ instrumentation or a listener's personal preferences.
 | BPM returned | 206 | 323 | 173 | 150 |
 | BPM within 4% | 97 (26.9%) | 280 (77.8%) | 151 (83.9%) | 129 (71.7%) |
 | BPM allowing half or double | 162 (45.0%) | 304 (84.4%) | 162 (90.0%) | 142 (78.9%) |
-| Mean beat F1 at ±70 ms | 0.273 | 0.668 | 0.737 | 0.599 |
+| Mean beat F1 at ±70 ms | 0.273 | 0.669 | 0.737 | 0.600 |
 | Key returned | 286 | 305 | 149 | 156 |
 | Exact key | 145 (40.3%) | 221 (61.4%) | 121 (67.2%) | 100 (55.6%) |
 | Mean chroma overlap | 0.771 | 0.809 | 0.749 | 0.868 |
 
 The updated estimator missed tempo on 37 recordings, with 8 estimates at
-half tempo and 16 at double tempo. Of 19,117 detected beats, 14,145 matched
-the 21,120 reference beats (74.0% precision, 67.0% recall). Excluding three
+half tempo and 16 at double tempo. Of 19,099 detected beats, 14,146 matched
+the 21,120 reference beats (74.1% precision, 67.0% recall). Excluding three
 recordings with reported annotation issues gave 77.6% strict tempo accuracy,
 61.3% key accuracy and 0.666 mean beat F1.
 
@@ -32,11 +32,37 @@ data respectively. Confidence is uncalibrated.
 
 | Style (72 each) | Correct BPM | Mean beat F1 | Exact key | Chroma overlap |
 | --- | ---: | ---: | ---: | ---: |
-| Bossa nova | 65 | 0.704 | 56 | 0.819 |
-| Funk | 65 | 0.804 | 31 | 0.778 |
+| Bossa nova | 65 | 0.705 | 56 | 0.819 |
+| Funk | 65 | 0.805 | 31 | 0.778 |
 | Jazz | 49 | 0.582 | 42 | 0.811 |
 | Rock | 62 | 0.795 | 39 | 0.801 |
 | Singer-songwriter | 39 | 0.455 | 53 | 0.834 |
+
+### Effect of excerpt length
+
+Each recording contributed two excerpts starting at 10% and 55% of its
+duration. Each row compares the previous and updated engines on 720 clips.
+The last column compares the previous default and the updated `segment`
+profile in 360 searches from the earlier clip to the later clips.
+
+| Length | Correct BPM | Mean beat F1 | Global key matches | Chroma overlap | Hits at 5 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2 s | 73 → 59 | 0.144 → 0.113 | 102 → 113 | 0.697 → 0.743 | 107 → 106 |
+| 4 s | 151 → 197 | 0.226 → 0.234 | 113 → 146 | 0.721 → 0.766 | 148 → 157 |
+| 6 s | 180 → 295 | 0.258 → 0.297 | 127 → 193 | 0.734 → 0.779 | 170 → 212 |
+
+Double-tempo estimates fell from 84 to 25 on six-second clips. At alternate
+start positions of 5% and 50%, correct tempo estimates rose from 169 to 298.
+On two-second clips, tempo accuracy fell from 10.1% to 8.2%. Prefer the
+whole recording for tempo estimation when available.
+
+With `--clips`, the `clip_analysis` field uses reference beats from the
+first frame up to the exclusive end of the clip, relative to its start.
+Only the overlapping part of each note contributes to chroma. Two of the
+two-second clips had no annotated note duration, leaving 718 for the
+chroma average. Tempo and key use recording-level labels. A short passage
+may suggest a different key, so global key agreement has limited value as
+a measure of local key accuracy.
 
 ## Retrieval
 
@@ -47,35 +73,35 @@ designed for the task.
 | Target | Setting | Top 1 | Hit at 5 | Precision at 5 | MRR |
 | --- | --- | ---: | ---: | ---: | ---: |
 | Same lead sheet | Previous | 161 (44.7%) | 273 (75.8%) | 26.2% | 0.587 |
-| Same lead sheet | Updated default | 222 (61.7%) | 326 (90.6%) | 46.4% | 0.741 |
+| Same lead sheet | Updated default | 220 (61.1%) | 326 (90.6%) | 46.5% | 0.739 |
 | Same lead sheet | `performance` | 295 (81.9%) | 349 (96.9%) | 67.9% | 0.886 |
 | Same style, other sheet | Previous | 72 (20.0%) | 182 (50.6%) | 15.3% | 0.355 |
 | Same style, other sheet | Updated default | 82 (22.8%) | 193 (53.6%) | 21.9% | 0.382 |
-| Same style, other sheet | `style` | 104 (28.9%) | 253 (70.3%) | 26.7% | 0.458 |
+| Same style, other sheet | `style` | 104 (28.9%) | 250 (69.4%) | 26.6% | 0.459 |
 | Same recording, 6 s clips | Previous | 105 (29.2%) | 170 (47.2%) | 9.4% | 0.378 |
-| Same recording, 6 s clips | Updated default | 120 (33.3%) | 196 (54.4%) | 10.9% | 0.436 |
-| Same recording, 6 s clips | `segment` | 130 (36.1%) | 208 (57.8%) | 11.6% | 0.466 |
+| Same recording, 6 s clips | Updated default | 118 (32.8%) | 188 (52.2%) | 10.4% | 0.428 |
+| Same recording, 6 s clips | `segment` | 128 (35.6%) | 212 (58.9%) | 11.8% | 0.463 |
 
 For style retrieval, the default hit rate at five remains below the random
 baseline of 61.5%. The `style` profile exceeds that baseline, though its hit
-rate for the same lead sheet drops to 50.6%.
+rate for the same lead sheet drops to 50.3%.
 
 <details>
 <summary>Compare all 11 settings on the updated engine (hits at five)</summary>
 
 | Setting | Lead sheet | Style | 6 s excerpt |
 | --- | ---: | ---: | ---: |
-| `default` | 326 | 193 | 196 |
-| `performance` | 349 | 140 | 205 |
-| `style` | 182 | 253 | 68 |
-| `segment` | 345 | 174 | 208 |
+| `default` | 326 | 193 | 188 |
+| `performance` | 349 | 141 | 198 |
+| `style` | 181 | 250 | 74 |
+| `segment` | 345 | 174 | 212 |
 | `timbre_only` | 62 | 225 | 52 |
-| `no_timbre` | 343 | 171 | 184 |
-| `no_harmony` | 246 | 229 | 104 |
-| `no_tempo` | 285 | 168 | 194 |
-| `no_rhythm` | 331 | 187 | 206 |
-| `no_energy` | 328 | 195 | 201 |
-| `no_structure` | 328 | 195 | 194 |
+| `no_timbre` | 343 | 171 | 183 |
+| `no_harmony` | 247 | 229 | 106 |
+| `no_tempo` | 285 | 168 | 186 |
+| `no_rhythm` | 330 | 187 | 207 |
+| `no_energy` | 328 | 194 | 191 |
+| `no_structure` | 328 | 194 | 190 |
 
 </details>
 
@@ -94,17 +120,24 @@ two columns compare the previous default to `performance` and `style` respective
 
 | Queries | Correct BPM | Mean beat F1 | Exact key | Chroma overlap | Sheet hits at 5 | Style hits at 5 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Reserved players (120) | 26 → 80 | 0.230 → 0.560 | 46 → 73 | 0.770 → 0.810 | 97 → 114 | 64 → 82 |
-| Reserved players and sheets (40) | 9 → 28 | 0.243 → 0.609 | 18 → 23 | 0.783 → 0.821 | 34 → 38 | 21 → 28 |
+| Reserved players (120) | 26 → 80 | 0.230 → 0.560 | 46 → 73 | 0.770 → 0.810 | 97 → 114 | 64 → 81 |
+| Reserved players and sheets (40) | 9 → 28 | 0.243 → 0.610 | 18 → 23 | 0.783 → 0.821 | 34 → 38 | 21 → 27 |
 
 For `segment` we saw preliminary full-corpus results before comparing weighting
 rules on the 160 development recordings and part of a separate local library.
 The final rule increases the tempo weight at 16 detected query beats. For
-the 120 queries, segment hits at five went from 55 to 63 with the updated
-default and 65 with `segment`. For the 40-query subset the corresponding
-counts were 17, 21 and 20. Moving the six-second clips to the 5% and 50%
-positions gave 197 hits with the updated default and 213 with `segment` over
+the 120 queries, segment hits at five went from 55 to 62 with the updated
+default and 66 with `segment`. For the 40-query subset the corresponding
+counts were 17, 17 and 18. Moving the six-second clips to the 5% and 50%
+positions gave 195 hits with the updated default and 211 with `segment` over
 all 360 queries.
+
+After seeing many double-tempo errors in a preliminary aggregate, we used
+the 160 development recordings and synthetic attacks to adjust short-clip
+timing. On the 240 six-second clips from players 04–05, correct BPM estimates
+rose from 44 to 63 while mean beat F1 fell from 0.199 to 0.195. On the 80
+clips that also used reserved sheets, correct BPM estimates rose from 18 to
+23 and mean beat F1 fell from 0.242 to 0.236.
 
 These results are descriptive. Queries share players and sheets, and all
 subsets reuse a corpus evaluated previously. Independent recordings are
@@ -172,7 +205,10 @@ audio to JAMS annotations by stem and prints aggregate JSON.
 ```sh
 python3 -B -m unittest discover -s evaluation
 python3 -B evaluation/benchmark.py guitarset /path/to/GuitarSet
-python3 -B evaluation/benchmark.py guitarset /path/to/GuitarSet --clips 6 10 55
+for seconds in 2 4 6; do
+  python3 -B evaluation/benchmark.py guitarset /path/to/GuitarSet --clips "$seconds" 10 55
+done
+python3 -B evaluation/benchmark.py guitarset /path/to/GuitarSet --clips 6 5 50
 python3 -B evaluation/benchmark.py guitarset /path/to/GuitarSet --development
 ```
 
@@ -189,7 +225,10 @@ base=$(mktemp -d)
 git archive 567ef8c | tar -xf - -C "$base"
 cp evaluation/benchmark.py "$base/evaluation/"
 python3 -B "$base/evaluation/benchmark.py" guitarset /path/to/GuitarSet
-python3 -B "$base/evaluation/benchmark.py" guitarset /path/to/GuitarSet --clips 6 10 55
+for seconds in 2 4 6; do
+  python3 -B "$base/evaluation/benchmark.py" guitarset /path/to/GuitarSet --clips "$seconds" 10 55
+done
+python3 -B "$base/evaluation/benchmark.py" guitarset /path/to/GuitarSet --clips 6 5 50
 ```
 
 ## Check a local collection
@@ -213,4 +252,4 @@ JSON contains only aggregates. Key and BPM agreement (larger/smaller BPM
 ≤ 1.04) use pairs with both estimates. These values and the median absolute
 changes in eight metrics describe within-track variation. Measuring accuracy
 requires reference labels. Complete rankings use quadratic time and memory.
-Keep recordings and private results outside the repository.
+Keep recordings and private results out of version control.
