@@ -79,8 +79,8 @@ def agreement(pairs, field, same):
     return {"available": len(known), "agree": sum(same(a, b) for a, b in known)}
 
 
-def excerpt_pair(w, seconds, starts):
-    """Make equal-length WAV excerpts at two percentages of the recording."""
+def timed_excerpts(w, seconds, starts):
+    """Return two (start frame, WAV bytes) pairs using exact integer offsets."""
     if seconds <= 0 or not 0 <= starts[0] < starts[1] < 100:
         raise ValueError("expected positive seconds and increasing start percentages in [0, 100)")
     frames = seconds * w.getframerate()
@@ -97,8 +97,12 @@ def excerpt_pair(w, seconds, starts):
         with wave.open(buf, "wb") as clip:
             clip.setparams(w.getparams())
             clip.writeframes(data)
-        clips.append(buf.getvalue())
+        clips.append((start, buf.getvalue()))
     return clips
+
+
+def excerpt_pair(w, seconds, starts):
+    return [clip for _, clip in timed_excerpts(w, seconds, starts)]
 
 
 def segment_scores(labels, rankings, queries=None):
@@ -192,9 +196,16 @@ def beat_matches(reference, detections):
     return matches
 
 
-def compare(report, jams):
-    if abs(report["frames"] / report["rate"] - jams["file_metadata"]["duration"]) > 0.01:
+def compare(report, jams, *, start_frame=None):
+    """Compare a recording or excerpt with the annotated tempo and global key."""
+    duration = jams["file_metadata"]["duration"]
+    offset = 0 if start_frame is None else start_frame
+    start = offset / report["rate"]
+    end = (offset + report["frames"]) / report["rate"]
+    if start_frame is None and abs(end - duration) > 0.01:
         raise ValueError("audio duration does not match annotation")
+    if start_frame is not None and (start < 0 or end > duration + 0.01):
+        raise ValueError("excerpt outside annotated recording")
     data = defaultdict(list)
     for annotation in jams["annotations"]:
         if annotation["namespace"] in {"tempo", "key_mode", "beat_position", "note_midi"}:
@@ -204,22 +215,26 @@ def compare(report, jams):
     expected = key_name(key["value"])
     bpm = report["bpm"] or 0
     reference = tempo["value"]
-    grid = [b["time"] for b in data["beat_position"]]
+    grid = [b["time"] - start for b in data["beat_position"]
+            if start_frame is None or start <= b["time"] < end]
     beats = [i / report["rate"] for i in report["beats"]]
     matched = beat_matches(grid, beats)
     # This is a duration proxy, not the energy distribution of a recording.
     notes = [0.0] * 12
     for n in data["note_midi"]:
-        notes[round(n["value"]) % 12] += n["duration"]
+        length = n["duration"]
+        if start_frame is not None:
+            length = max(0, min(end, n["time"] + length) - max(start, n["time"]))
+        notes[round(n["value"]) % 12] += length
     length = sum(notes)
-    overlap = sum(min(n / length, c) for n, c in zip(notes, report["chroma"]))
+    overlap = sum(min(n / length, c) for n, c in zip(notes, report["chroma"])) if length else None
     return {
         "bpm": report["bpm"] is not None,
         "strict": abs(bpm - reference) <= 0.04 * reference,
         "half": abs(bpm - 0.5 * reference) <= 0.02 * reference,
         "double": abs(bpm - 2 * reference) <= 0.08 * reference,
         "beats": len(beats), "grid": len(grid), "matched": matched,
-        "f1": 2 * matched / (len(grid) + len(beats)),
+        "f1": 2 * matched / (len(grid) + len(beats)) if grid or beats else None,
         "key": report["key"] is not None,
         "correct": report["key"] == expected,
         "tonic": (report["key"] or "").split(" ")[0] == expected.split(" ")[0],
@@ -232,8 +247,13 @@ def summary(rows):
     keys = ["bpm", "strict", "half", "double", "beats", "grid", "matched",
             "key", "correct", "tonic"]
     counts = {k: sum(r[k] for r in rows) for k in keys}
-    return {"n": len(rows), **counts, "macro_f1": mean(r["f1"] for r in rows),
-            "chroma_overlap": mean(r["chroma"] for r in rows)}
+    result = {"n": len(rows), **counts}
+    for field, name in [("f1", "macro_f1"), ("chroma", "chroma_overlap")]:
+        values = [r[field] for r in rows if r[field] is not None]
+        result[name] = mean(values) if values else None
+        if len(values) != len(rows):
+            result[name + "_count"] = len(values)
+    return result
 
 
 def cross_player(labels, order, queries=None):
@@ -270,22 +290,31 @@ def held_out_queries(labels):
     return {"held_out_players": players, "held_out_players_and_sheets": both}
 
 
-def guitarset_segments(names, recordings, development, excerpts):
+def guitarset_segments(names, recordings, annotations, development, excerpts):
     seconds, first, last = excerpts
 
     def items():
         for i, name in enumerate(names):
             with wave.open(io.BytesIO(recordings.read(name + "_mic.wav")), "rb") as w:
-                clips = excerpt_pair(w, seconds, (first, last))
-            for part, clip in enumerate(clips):
-                yield (i, part), clip
+                clips = timed_excerpts(w, seconds, (first, last))
+            for part, (start, clip) in enumerate(clips):
+                yield (i, part, start), clip
 
-    labels, reports, rankings = analyze(items())
+    timed_labels, reports, rankings = analyze(items())
+    labels = [(i, part) for i, part, _ in timed_labels]
     pairs = list(zip(reports[::2], reports[1::2], strict=True))
-    result = {**consistency(pairs), **segment_scores(labels, rankings)}
+    rows = []
+    for i, name in enumerate(names):
+        jams = json.loads(annotations.read(name + ".jams"))
+        for index in (2 * i, 2 * i + 1):
+            rows.append(compare(reports[index], jams, start_frame=timed_labels[index][2]))
+    result = {"clip_analysis": summary(rows), **consistency(pairs), **segment_scores(labels, rankings)}
     if not development:
-        groups = held_out_queries([name.split("_") for name in names])
-        result["subsets"] = {k: segment_scores(labels, rankings, v) for k, v in groups.items()}
+        result["subsets"] = {}
+        for group, queries in held_out_queries([name.split("_") for name in names]).items():
+            subset = segment_scores(labels, rankings, queries)
+            subset["clip_analysis"] = summary([rows[2 * i + part] for i in queries for part in (0, 1)])
+            result["subsets"][group] = subset
     return result
 
 
@@ -310,7 +339,7 @@ def guitarset(root, development=False, excerpts=None):
         # Avoid sorting ties by the lead-sheet name.
         random.Random(42).shuffle(names)
         if excerpts is not None:
-            return guitarset_segments(names, recordings, development, excerpts)
+            return guitarset_segments(names, recordings, annotations, development, excerpts)
         labels, reports, rankings = analyze(
             (name.split("_"), recordings.read(name + "_mic.wav")) for name in names
         )
