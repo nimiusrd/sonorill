@@ -19,6 +19,13 @@ import zipfile
 METRICS = "energy brightness bass density rhythm dynamics complexity contrast".split()
 # Timing and duplicate note reports in marl/GuitarSet issues 5 and 4.
 FLAGGED = {"04_BN3-154-E_comp", "04_Jazz1-200-B_comp", "02_Funk2-119-G_comp"}
+# Frozen before changing the analyzer. Two sheets per style, sampled from
+# the slower and faster halves with seed 42. These IDs never reach Rust.
+HELD_OUT_PLAYERS = {"04", "05"}
+HELD_OUT_SHEETS = {
+    "BN1-147-Gb", "BN2-131-B", "Funk1-97-C", "Funk2-119-G", "Jazz1-130-D",
+    "Jazz3-150-C", "Rock1-130-A", "Rock2-85-F", "SS2-88-F", "SS3-98-C",
+}
 
 
 def analyze(items):
@@ -72,7 +79,42 @@ def agreement(pairs, field, same):
     return {"available": len(known), "agree": sum(same(a, b) for a, b in known)}
 
 
-def local_items(root, counts):
+def excerpt_pair(w, seconds, starts):
+    """Make equal-length WAV excerpts at two percentages of the recording."""
+    if seconds <= 0 or not 0 <= starts[0] < starts[1] < 100:
+        raise ValueError("expected positive seconds and increasing start percentages in [0, 100)")
+    frames = seconds * w.getframerate()
+    first, last = (w.getnframes() * p // 100 for p in starts)
+    if first + frames > last or last + frames > w.getnframes():
+        raise ValueError("recording too short for non-overlapping excerpts")
+    clips = []
+    for start in (first, last):
+        w.setpos(start)
+        data = w.readframes(frames)
+        if len(data) != frames * w.getnchannels() * w.getsampwidth():
+            raise ValueError("truncated clip")
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as clip:
+            clip.setparams(w.getparams())
+            clip.writeframes(data)
+        clips.append(buf.getvalue())
+    return clips
+
+
+def segment_scores(labels, rankings, queries=None):
+    """Only later excerpts compete. Earlier excerpts and full tracks are never hits."""
+    anchors = [i for i, (recording, part) in enumerate(labels)
+               if part == 0 and (queries is None or recording in queries)]
+    n = sum(part == 1 for _, part in labels)
+    result = {"pairs": len(anchors)}
+    for profile, order in rankings.items():
+        rows = [[labels[j][0] == labels[i][0] for j in order[i] if labels[j][1] == 1]
+                for i in anchors]
+        result[profile] = retrieval(rows, n, 1)
+    return result
+
+
+def local_items(root, counts, excerpts=None):
     """Do not persist file names, clips or per-recording features."""
     seen = set()
     paths = sorted(p for p in root.rglob("*") if p.is_file() and p.suffix.lower() == ".wav")
@@ -84,17 +126,8 @@ def local_items(root, counts):
             if length < 60 * rate:
                 counts["short"] += 1
                 continue
-            clips = []
-            for percent in (20, 65):
-                w.setpos(length * percent // 100)
-                data = w.readframes(20 * rate)
-                if len(data) != 20 * rate * w.getnchannels() * w.getsampwidth():
-                    raise ValueError("truncated clip")
-                buf = io.BytesIO()
-                with wave.open(buf, "wb") as clip:
-                    clip.setparams(w.getparams())
-                    clip.writeframes(data)
-                clips.append(buf.getvalue())
+            seconds, first, last = excerpts or (20, 20, 65)
+            clips = excerpt_pair(w, seconds, (first, last))
         # Remove exact duplicates of the pair before assigning anonymous IDs.
         identity = tuple(hashlib.sha256(c).digest() for c in clips)
         if identity in seen:
@@ -104,24 +137,12 @@ def local_items(root, counts):
         number = len(seen)
         for part, clip in enumerate(clips):
             yield (number, part), clip
-        yield (number, 2), path
+        if excerpts is None:
+            yield (number, 2), path
 
 
-def local(root):
-    counts = Counter()
-    labels, reports, rankings = analyze(local_items(root, counts))
-    pairs = list(zip(reports[::3], reports[1::3], strict=True))
-    full = reports[2::3]
-    n = len(pairs)
-    if n < 5:
-        raise ValueError("need at least five distinct WAVs of 60 seconds or longer")
-    result = {
-        "input": dict(counts), "pairs": n,
-        "full": {
-            "seconds": sum(r["frames"] / r["rate"] for r in full),
-            "bpm": sum(r["bpm"] is not None for r in full),
-            "key": sum(r["key"] is not None for r in full),
-        },
+def consistency(pairs):
+    return {
         "bpm": agreement(pairs, "bpm", lambda a, b: max(a, b) / min(a, b) <= 1.04),
         "key": agreement(pairs, "key", lambda a, b: a == b),
         "median_absolute_change": {
@@ -129,10 +150,27 @@ def local(root):
             for i, name in enumerate(METRICS)
         },
     }
-    for name, order in rankings.items():
-        rows = [[labels[j][0] == labels[i][0] for j in order[i] if labels[j][1] == 1]
-                for i in range(0, len(labels), 3)]
-        result[name] = retrieval(rows, n, 1)
+
+
+def local(root, excerpts=None):
+    counts = Counter()
+    labels, reports, rankings = analyze(local_items(root, counts, excerpts))
+    step = 3 if excerpts is None else 2
+    pairs = list(zip(reports[::step], reports[1::step], strict=True))
+    if len(pairs) < 5:
+        raise ValueError("need at least five distinct WAVs of 60 seconds or longer")
+    result = {"input": dict(counts), **consistency(pairs), **segment_scores(labels, rankings)}
+    if excerpts is None:
+        full = reports[2::3]
+        result["full"] = {
+            "seconds": sum(r["frames"] / r["rate"] for r in full),
+            "bpm": sum(r["bpm"] is not None for r in full),
+            "key": sum(r["key"] is not None for r in full),
+        }
+    # The latter half of the shuffled collection can serve as extra queries
+    # while retaining every recording in the candidate set.
+    second_half = range(len(pairs) // 2 + 1, len(pairs) + 1)
+    result["subsets"] = {"second_half": segment_scores(labels, rankings, second_half)}
     return result
 
 
@@ -198,19 +236,60 @@ def summary(rows):
             "chroma_overlap": mean(r["chroma"] for r in rows)}
 
 
-def cross_player(labels, order):
-    """Keep all ten other performances of a lead sheet, then exclude them for style."""
+def cross_player(labels, order, queries=None):
+    """Filter queries independently of the gallery. Remove same-sheet hits for style."""
     lead_rows, style_rows = [], []
-    for (player, lead, _), ranking in zip(labels, order, strict=True):
+    sizes = set()
+    if queries is None:
+        queries = range(len(labels))
+    for i in queries:
+        player, lead, _ = labels[i]
+        ranking = order[i]
+        # Keep missing candidates in the denominators, even for empty rankings.
+        gallery = [other for p, other, _ in labels if p != player]
+        sizes.add((len(gallery), gallery.count(lead),
+                   sum(other != lead and style(other) == style(lead) for other in gallery)))
         others = [labels[i][1] for i in ranking if labels[i][0] != player]
         lead_rows.append([other == lead for other in others])
         style_rows.append([style(other) == style(lead) for other in others if other != lead])
-    # Six players x 30 sheets x two roles. Five styles, six sheets each.
-    return {"lead": retrieval(lead_rows, 300, 10),
-            "style": retrieval(style_rows, 290, 50)}
+    if len(sizes) != 1:
+        raise ValueError("expected balanced GuitarSet galleries")
+    n, same_sheet, same_style = sizes.pop()
+    return {"lead": retrieval(lead_rows, n, same_sheet),
+            "style": retrieval(style_rows, n - same_sheet, same_style)}
 
 
-def guitarset(root):
+def development_item(name):
+    player, sheet, _ = name.split("_")
+    return player not in HELD_OUT_PLAYERS and sheet not in HELD_OUT_SHEETS
+
+
+def held_out_queries(labels):
+    players = [i for i, (player, _, _) in enumerate(labels) if player in HELD_OUT_PLAYERS]
+    both = [i for i in players if labels[i][1] in HELD_OUT_SHEETS]
+    return {"held_out_players": players, "held_out_players_and_sheets": both}
+
+
+def guitarset_segments(names, recordings, development, excerpts):
+    seconds, first, last = excerpts
+
+    def items():
+        for i, name in enumerate(names):
+            with wave.open(io.BytesIO(recordings.read(name + "_mic.wav")), "rb") as w:
+                clips = excerpt_pair(w, seconds, (first, last))
+            for part, clip in enumerate(clips):
+                yield (i, part), clip
+
+    labels, reports, rankings = analyze(items())
+    pairs = list(zip(reports[::2], reports[1::2], strict=True))
+    result = {**consistency(pairs), **segment_scores(labels, rankings)}
+    if not development:
+        groups = held_out_queries([name.split("_") for name in names])
+        result["subsets"] = {k: segment_scores(labels, rankings, v) for k, v in groups.items()}
+    return result
+
+
+def guitarset(root, development=False, excerpts=None):
     audio = root / "audio_mono-mic.zip"
     notes = root / "annotation.zip"
     for path, expected in [(audio, "275966d6610ac34999b58426beb119c3"),
@@ -224,8 +303,14 @@ def guitarset(root):
                        if n.endswith(".jams"))
         if len(set(names)) != 360 or len(names) != 360:
             raise ValueError("expected 360 distinct annotated recordings")
+        if development:
+            names = [name for name in names if development_item(name)]
+            if len(names) != 160:
+                raise ValueError("expected 160 development recordings")
         # Avoid sorting ties by the lead-sheet name.
         random.Random(42).shuffle(names)
+        if excerpts is not None:
+            return guitarset_segments(names, recordings, development, excerpts)
         labels, reports, rankings = analyze(
             (name.split("_"), recordings.read(name + "_mic.wav")) for name in names
         )
@@ -244,6 +329,13 @@ def guitarset(root):
     results = {"analysis": {k: summary(v) for k, v in sorted(groups.items())}}
     for name, order in rankings.items():
         results[name] = cross_player(labels, order)
+    if not development:
+        results["subsets"] = {}
+        for group, queries in held_out_queries(labels).items():
+            subset = {"analysis": summary([groups["all"][i] for i in queries])}
+            for name, order in rankings.items():
+                subset[name] = cross_player(labels, order, queries)
+            results["subsets"][group] = subset
     return results
 
 
@@ -255,6 +347,17 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("corpus", choices=["guitarset", "local"])
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--clips", nargs=3, type=int, metavar=("SECONDS", "FIRST_PCT", "LAST_PCT"),
+                        help="only compare two non-overlapping clips from each recording")
+    parser.add_argument("--development", action="store_true",
+                        help="only analyze the 160 GuitarSet recordings used for development")
     args = parser.parse_args()
-    run = guitarset if args.corpus == "guitarset" else local
-    print(json.dumps(run(args.directory), indent=2, allow_nan=False))
+    if args.corpus == "guitarset":
+        result = guitarset(args.directory, args.development, args.clips)
+    elif args.development:
+        parser.error("--development is only available for GuitarSet")
+    else:
+        result = local(args.directory, args.clips)
+    if args.clips is not None:
+        result["clips"] = args.clips
+    print(json.dumps(result, indent=2, allow_nan=False))
