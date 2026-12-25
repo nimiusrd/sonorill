@@ -14,7 +14,7 @@ const MIN_BEATS: usize = 4;
 pub struct Rhythm {
     /// Representative tempo in beats per minute (40–240), if supported by the input.
     pub bpm: Option<f64>,
-    /// Relative periodicity from 0 to 1.0 Zero means no accepted tempo.
+    /// Relative periodicity from 0 to 1. Zero means no accepted tempo.
     pub confidence: f64,
     /// Detected beats in ascending order, in zero-based PCM frames.
     /// Divide by the sample rate for seconds. Missing beats are not synthesized.
@@ -88,12 +88,12 @@ impl RhythmAnalyzer {
             self.subframe = 0;
             self.filled += 1;
             if self.filled == self.window.len() {
-                self.analyze_window();
+                self.analyze_window(None);
             }
         }
     }
 
-    fn analyze_window(&mut self) {
+    fn analyze_window(&mut self, tail_reference: Option<f32>) {
         let n = self.window.len();
         self.power.fill(0.0);
         for ch in 0..self.channels {
@@ -117,17 +117,14 @@ impl RhythmAnalyzer {
             .zip(&self.power[1..])
             .map(|(band, &value)| (value - band[0].max(band[1]).max(band[2])).max(0.0))
             .sum();
-        // Zero padding at a cut can create broadband energy without an attack.
-        let tail = self.filled < n
-            && self.power.iter().map(|v| v.powi(4)).sum::<f64>()
-                < self.previous.iter().map(|v| v.powi(4)).sum::<f64>();
+        let cut = tail_reference.is_some_and(|before| !self.has_tail_attack(before));
         std::mem::swap(&mut self.previous, &mut self.power);
         // Suppress the recent noise floor and small changes in steady tones.
         let background = self.history.iter().sum::<f64>() / self.history.len() as f64;
         let strength = (flux - 0.7 * background).max(0.0);
         self.history.rotate_left(1);
         self.history[self.history.len() - 1] = flux;
-        if !tail && strength > 0.16 * strongest {
+        if !cut && strength > 0.16 * strongest {
             self.record_attack(strength);
         }
 
@@ -136,6 +133,15 @@ impl RhythmAnalyzer {
         self.peaks.copy_within(self.hop.., 0);
         self.peaks[n - self.hop..].fill((0.0, 0));
         self.filled = self.filled.saturating_sub(self.hop);
+    }
+
+    fn has_tail_attack(&self, before: f32) -> bool {
+        // Padding a cut through a held note can create broadband flux. Require
+        // a clear rise in energy or in the unpadded PCM peaks. The latter also
+        // catches a single-sample attack on the very last frame.
+        let energy = |bins: &[f64]| bins.iter().map(|v| v.powi(4)).sum::<f64>();
+        energy(&self.power) > 4.0 * energy(&self.previous)
+            || self.peaks[..self.filled].iter().any(|p| p.0 > 3.0 * before)
     }
 
     fn record_attack(&mut self, strength: f64) {
@@ -169,8 +175,14 @@ impl RhythmAnalyzer {
         if self.subframe > 0 {
             self.filled += 1;
         }
+        // Keep one reference from the overlapping audio. Recomputing it as
+        // we flush would compare the last peaks against the padding itself.
+        let before = self.peaks[..self.window.len() / 2]
+            .iter()
+            .map(|p| p.0)
+            .fold(0.0, f32::max);
         while self.filled > self.window.len() / 2 - self.hop {
-            self.analyze_window();
+            self.analyze_window(Some(before));
         }
 
         // Near DC or Nyquist the carrier itself can look like repeated
@@ -189,13 +201,20 @@ impl RhythmAnalyzer {
         // snare between strong kicks can still support the faster pulse.
         let mut strengths: Vec<_> = self.onsets.iter().map(|o| o.strength).collect();
         let max = strengths.iter().copied().fold(0.0, f64::max);
-        let strong = strengths.iter().filter(|&&v| v > 0.1 * max).count();
+        let floor = 0.1 * max;
+        let strong = strengths.iter().filter(|&&v| v > floor).count();
         if strong < MIN_BEATS {
             return (Rhythm::default(), strong);
         }
         let index = (strengths.len() - 1) * 9 / 10;
         let scale = *strengths.select_nth_unstable_by(index, f64::total_cmp).1;
         self.onsets.retain_mut(|onset| {
+            // A sparse clip has little evidence over multiple bars. Use only
+            // the attacks that qualified it for tempo detection, so beating
+            // between sustained notes cannot supply extra subdivisions.
+            if strong <= 2 * MIN_BEATS && onset.strength <= floor {
+                return false;
+            }
             onset.strength = (onset.strength / scale).min(1.0).sqrt();
             onset.strength >= 0.10
         });

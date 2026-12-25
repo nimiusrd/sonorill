@@ -153,6 +153,51 @@ fn four_attacks_at_tempo_limits_keep_the_last_pcm_frame() {
 }
 
 #[test]
+fn a_cut_through_a_held_chord_is_not_an_extra_beat() {
+    for (rate, bpm) in [(8_000, 90), (44_100, 167), (48_000, 120)] {
+        let step = (60.0 * f64::from(rate) / f64::from(bpm)).round() as usize;
+        let mut audio = Vec::new();
+        for root in [60, 65, 67, 60] {
+            let frequencies = [root, root + 4, root + 7]
+                .map(|note| 440.0 * 2.0_f64.powf(f64::from(note - 69) / 12.0));
+            audio.extend((0..step).map(|i| {
+                let t = i as f64 / f64::from(rate);
+                (frequencies
+                    .iter()
+                    .map(|hz| (TAU * hz * t).sin())
+                    .sum::<f64>()
+                    / 3.0) as f32
+            }));
+        }
+        assert_eq!(analyze(rate, &audio[..3 * step]), Rhythm::default());
+        let rhythm = analyze(rate, &audio);
+        assert!(
+            (rhythm.bpm.unwrap() / f64::from(bpm) - 1.0).abs() < 0.04,
+            "{rhythm:?}"
+        );
+        assert_eq!(rhythm.beat_frames.len(), 4, "{rhythm:?}");
+        for (i, &beat) in rhythm.beat_frames.iter().enumerate() {
+            assert!((beat as usize).abs_diff(i * step) < rate as usize / 40);
+        }
+    }
+}
+
+#[test]
+fn a_real_last_sample_attack_survives_a_sustained_background() {
+    for rate in [16_000, 44_100, 48_000, 96_000] {
+        let step = u64::from(rate) / 2;
+        let frames = [0, step, 2 * step, 3 * step];
+        let mut audio = impulses(&frames);
+        for (i, s) in audio.iter_mut().enumerate() {
+            *s += (0.10 * (TAU * 220.0 * i as f64 / f64::from(rate)).sin()) as f32;
+        }
+        let rhythm = analyze(rate, &audio);
+        assert_eq!(rhythm.beat_frames, frames, "{rate}");
+        assert_eq!(rhythm.bpm, Some(120.0));
+    }
+}
+
+#[test]
 fn fading_in_a_low_tone_does_not_create_a_pulse() {
     for (rate, hz) in [(8_000, 20.0), (11_025, 55.0), (48_000, 65.4)] {
         let audio: Vec<_> = (0..4 * rate)
