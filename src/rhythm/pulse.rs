@@ -3,8 +3,18 @@
 use super::{MIN_BEATS, Onset, Rhythm};
 
 pub(super) fn detect(onsets: &[Onset], rate: u32) -> Rhythm {
-    estimate_period(onsets, rate)
-        .map(|(period, confidence)| track_beats(onsets, rate, period, confidence))
+    if onsets.len() < MIN_BEATS {
+        return Rhythm::default();
+    }
+    let span = (onsets[onsets.len() - 1].frame - onsets[0].frame) as f64 / f64::from(rate);
+    // Fade out the short-clip correction over the last third of the lag
+    // horizon (8–12 seconds). A cut often begins midway through a beat.
+    let horizon = (MAX_PERIOD * MULTIPLES) as f64 / 1000.0;
+    let short = (3.0 * (1.0 - span / horizon)).clamp(0.0, 1.0);
+    estimate_period(onsets, rate, span, short)
+        .map(|(period, confidence)| {
+            track_beats(onsets, rate, period, confidence, 4.0 * (1.0 - short))
+        })
         .unwrap_or_default()
 }
 
@@ -71,15 +81,19 @@ fn autocorrelation(onsets: &[Onset], rate: u32) -> Vec<f64> {
     ac
 }
 
-fn estimate_period(onsets: &[Onset], rate: u32) -> Option<(f64, f64)> {
-    if onsets.len() < MIN_BEATS {
-        return None;
-    }
+fn estimate_period(onsets: &[Onset], rate: u32, span: f64, short: f64) -> Option<(f64, f64)> {
     let ac = autocorrelation(onsets, rate);
     let background = &ac[MIN_PERIOD..MAX_PERIOD];
     let baseline = background.iter().sum::<f64>() / background.len() as f64;
-    // Use short lags for confidence even if the track has only four beats.
-    let pulse = |p: usize| (ac[p] + ac[2 * p] + 0.5 * ac[3 * p] + 0.8 * ac[4 * p]) / 3.3;
+    // A lag of t ms can only be observed over the remaining span. Without
+    // correcting for this, faster candidates get more pairs on short clips.
+    let loss = short / (1000.0 * span);
+    let overlap = |t: usize| (1.0 - t as f64 * loss).max(0.0);
+    let pulse = |p: usize| {
+        let support = overlap(p) + overlap(2 * p) + 0.5 * overlap(3 * p) + 0.8 * overlap(4 * p);
+        // Limit the correction to 2x for the confidence estimate.
+        (ac[p] + ac[2 * p] + 0.5 * ac[3 * p] + 0.8 * ac[4 * p]) / support.max(1.65)
+    };
     let merit = |p: usize| {
         // Prefer repeated evidence across eight beats, particularly the
         // fourth and eighth. A broad prior around 120 BPM helps resolve
@@ -88,13 +102,20 @@ fn estimate_period(onsets: &[Onset], rate: u32) -> Option<(f64, f64)> {
         let bars = (ac[4 * p] + ac[8 * p]) * 0.5;
         let offbeat = ((ac[p / 2] + ac[3 * p / 2]) * 0.5 - baseline).max(0.0);
         let prior = 1.0 / (1.0 + 0.9 * (p as f64 / 500.0).log2().powi(2));
-        (recurring - baseline + 0.5 * (bars - baseline) + 0.3 * offbeat) * (0.5 + prior)
+        let mut score = recurring + 0.5 * bars;
+        if short > 0.0 {
+            // Use the same lag weights as the score. Keep one eighth of
+            // the full support and cap the gain for barely observed lags.
+            let available = (1..=MULTIPLES).map(|i| overlap(i * p)).sum::<f64>();
+            let fraction = (available + 2.0 * (overlap(4 * p) + overlap(8 * p))) / 12.0;
+            score /= (0.125 + 0.875 * fraction).max(0.25);
+        }
+        (score - 1.5 * baseline + 0.3 * offbeat) * (0.5 + prior)
     };
     let candidate = (MIN_PERIOD..=MAX_PERIOD)
         .map(|p| (p, merit(p)))
         .max_by(|a, b| a.1.total_cmp(&b.1))?
         .0;
-    let span = (onsets.last()?.frame - onsets[0].frame) as f64 / f64::from(rate);
     let best = regular_pulse(onsets, rate)
         .and_then(|d| {
             (d.saturating_sub(30).max(MIN_PERIOD)..=(d + 30).min(MAX_PERIOD))
@@ -102,13 +123,16 @@ fn estimate_period(onsets: &[Onset], rate: u32) -> Option<(f64, f64)> {
         })
         .filter(|&d| pulse(d) > 0.3)
         .unwrap_or(candidate);
-    // Accidental coincidences are more common on short clips.
+    // Normalize background and direct evidence for the same loss of pairs.
+    // On brief clips require both repeated and direct support.
+    let baseline = baseline / overlap((MIN_PERIOD + MAX_PERIOD) / 2).max(0.4);
     let contrast = |value: f64| ((value - baseline) / (1.0 - baseline).max(0.01)).clamp(0.0, 1.0);
     let evidence = contrast(pulse(best));
-    if evidence < (0.5 / span.sqrt()).clamp(0.055, 0.3) {
+    let confidence = (evidence + contrast(ac[best] / overlap(best).max(0.5))) * 0.5;
+    let threshold = ((0.5 + 0.05 * short) / span.sqrt()).clamp(0.055, 0.45);
+    if evidence < threshold || confidence < short * threshold {
         return None;
     }
-    let confidence = (evidence + contrast(ac[best])) * 0.5;
     Some((best as f64 * f64::from(rate) / 1000.0, confidence))
 }
 
@@ -132,7 +156,7 @@ fn phase_error(frame: u64, phase: usize, period: f64) -> f64 {
 
 // Dynamic programming over quantized phases. A bounded transition cost
 // lets the tracker recover after a rest while discouraging sudden jumps.
-fn best_path(onsets: &[Onset], period: f64, tolerance: f64) -> (Vec<Segment>, usize) {
+fn best_path(onsets: &[Onset], period: f64, tolerance: f64, initial: f64) -> (Vec<Segment>, usize) {
     let mut parts = Vec::new();
     let mut prev = [0.0; PHASES];
     let mut first = 0;
@@ -156,7 +180,7 @@ fn best_path(onsets: &[Onset], period: f64, tolerance: f64) -> (Vec<Segment>, us
             for (i, o) in onsets[first..last].iter().enumerate() {
                 let error = phase_error(o.frame, k, period) / tolerance;
                 // The first attack is a phase cue, not a mandatory beat.
-                let boost = if first + i == 0 { 4.0 } else { 0.0 };
+                let boost = if first + i == 0 { initial } else { 0.0 };
                 *s += (o.strength + boost) * (1.0 - error.powi(2)).max(0.0);
             }
         }
@@ -173,9 +197,9 @@ fn best_path(onsets: &[Onset], period: f64, tolerance: f64) -> (Vec<Segment>, us
     (parts, k)
 }
 
-fn track_beats(onsets: &[Onset], rate: u32, period: f64, confidence: f64) -> Rhythm {
+fn track_beats(onsets: &[Onset], rate: u32, period: f64, confidence: f64, initial: f64) -> Rhythm {
     let tolerance = (period * 0.2).min(f64::from(rate) * 0.075);
-    let (parts, mut phase) = best_path(onsets, period, tolerance);
+    let (parts, mut phase) = best_path(onsets, period, tolerance, initial);
     // Backtrack, selecting observed attacks only. If two attacks compete
     // for a beat, keep the stronger one after discounting timing error.
     let mut beats = Vec::new();

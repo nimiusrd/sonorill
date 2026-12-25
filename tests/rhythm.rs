@@ -153,6 +153,22 @@ fn four_attacks_at_tempo_limits_keep_the_last_pcm_frame() {
 }
 
 #[test]
+fn clipped_pickups_and_subdivisions_do_not_anchor_the_beat_phase() {
+    for (step, bpm) in [(4_000, 120.0), (4_800, 100.0), (6_000, 80.0)] {
+        let frames = [2_000, 2_000 + step, 2_000 + 2 * step, 2_000 + 3 * step];
+        let mut audio = impulses(&frames);
+        audio[0] = 0.9;
+        for start in &frames[..2] {
+            audio[(start + step / 2) as usize] = 0.32;
+        }
+        audio.extend([0.0; 1_300]);
+        let rhythm = analyze(8_000, &audio);
+        assert_eq!(rhythm.bpm, Some(bpm), "{rhythm:?}");
+        assert_eq!(rhythm.beat_frames, frames);
+    }
+}
+
+#[test]
 fn a_cut_through_a_held_chord_is_not_an_extra_beat() {
     for (rate, bpm) in [(8_000, 90), (44_100, 167), (48_000, 120)] {
         let step = (60.0 * f64::from(rate) / f64::from(bpm)).round() as usize;
