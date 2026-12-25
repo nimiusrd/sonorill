@@ -189,3 +189,78 @@ fn ties_are_broken_by_id_before_truncation_and_query_is_excluded() {
     assert!(find_similar(&tracks, &2, 0, weights).is_empty());
     assert!(find_similar(&tracks, &5, 5, weights).is_empty());
 }
+
+#[test]
+fn profiles_prioritize_different_matches_without_changing_component_scores() {
+    let mut report = analyze(&pulse(220.0, 120));
+    // Isolate tempo, chroma and beat spacing while holding the other
+    // descriptors fixed. The second excerpt plays at a different speed.
+    let mut track = |bpm, pitch, step, count| {
+        report.tonality.chroma = [0.0; 12];
+        report.tonality.chroma[pitch] = 1.0;
+        report.rhythm.bpm = Some(bpm);
+        report.rhythm.beat_frames = (0..count).map(|i| i * step).collect();
+        report.features().unwrap()
+    };
+    let tracks = BTreeMap::from([
+        ("query", track(120.0, 9, 4_000_u64, 8_u64)),
+        ("slower", track(96.0, 9, 5_000, 8)),
+        ("transposed", track(120.0, 2, 4_000, 8)),
+        ("rests", track(120.0, 9, 8_000, 4)),
+    ]);
+    assert_eq!(SimilarityWeights::default(), SimilarityWeights::BALANCED);
+    for (weights, expected) in [
+        (SimilarityWeights::PERFORMANCE, "rests"),
+        (SimilarityWeights::STYLE, "transposed"),
+        (SimilarityWeights::for_segment(&tracks["query"]), "slower"),
+    ] {
+        let hits = find_similar(&tracks, &"query", 3, weights);
+        assert_eq!(*hits[0].id, expected, "{hits:?}");
+        for hit in hits {
+            let rhythm = if *hit.id == "rests" { 0.4 } else { 1.0 };
+            assert!((hit.similarity.rhythm - rhythm).abs() < 1e-12);
+            assert!((0.0..=1.0).contains(&hit.similarity.score));
+            assert_eq!(
+                tracks[hit.id].similarity(&tracks["query"], weights),
+                Some(hit.similarity)
+            );
+        }
+    }
+}
+
+#[test]
+fn excerpt_weights_depend_on_the_query_beat_count() {
+    let mut report = analyze(&pulse(220.0, 120));
+    for (count, tempo) in [(0, 5), (15, 5), (16, 30), (24, 30)] {
+        report.rhythm.beat_frames = (0..count).map(|i| i * 4_000).collect();
+        let weights = SimilarityWeights::for_segment(&report.features().unwrap());
+        assert_eq!(weights.tempo, tempo);
+        assert_eq!(
+            weights.timbre
+                + weights.harmony
+                + weights.tempo
+                + weights.rhythm
+                + weights.energy
+                + weights.structure,
+            100
+        );
+    }
+}
+
+#[test]
+fn relative_beat_intervals_are_continuous_at_bin_edges_and_bound_long_rests() {
+    let mut report = analyze(&pulse(220.0, 120));
+    let mut with_gap = |gap: u64| {
+        report.rhythm.beat_frames = vec![0, 4_000, 4_000 + gap, 8_000 + gap];
+        report.features().unwrap()
+    };
+    let seed = with_gap(4_000);
+    let compare = |other| {
+        seed.similarity(&other, SimilarityWeights::STYLE)
+            .unwrap()
+            .rhythm
+    };
+    assert!(compare(with_gap(4_001)) > 0.999);
+    assert!(compare(with_gap(8_000)) < 0.9);
+    assert_eq!(compare(with_gap(16_000)), compare(with_gap(24_000)));
+}

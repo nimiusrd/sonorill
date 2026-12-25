@@ -41,9 +41,14 @@ fn parse_weights(list: &str) -> io::Result<SimilarityWeights> {
     Ok(weights)
 }
 
+enum Selection {
+    Fixed(SimilarityWeights),
+    Segment,
+}
+
 pub fn run(args: impl Iterator<Item = OsString>) -> Result<(), Error> {
     let mut args = args.peekable();
-    let mut weights = SimilarityWeights::default();
+    let mut selection = None;
     let mut limit = 10;
     while let Some(arg) = args.peek().and_then(|a| a.to_str()) {
         match arg {
@@ -55,12 +60,32 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<(), Error> {
                     .filter(|&n| n > 0)
                     .ok_or_else(|| invalid("expected a positive limit"))?;
             }
+            "--weights" | "--profile" if selection.is_some() => {
+                return Err(invalid("specify --profile or --weights only once").into());
+            }
+            "--profile" => {
+                args.next();
+                selection = Some(match args.next().as_deref().and_then(|s| s.to_str()) {
+                    Some("balanced") => Selection::Fixed(SimilarityWeights::BALANCED),
+                    Some("performance") => Selection::Fixed(SimilarityWeights::PERFORMANCE),
+                    Some("style") => Selection::Fixed(SimilarityWeights::STYLE),
+                    Some("segment") => Selection::Segment,
+                    _ => {
+                        return Err(invalid(
+                            "expected profile balanced, performance, style or segment",
+                        )
+                        .into());
+                    }
+                });
+            }
             "--weights" => {
                 args.next();
                 let value = args
                     .next()
                     .ok_or_else(|| invalid("expected a weight list"))?;
-                weights = parse_weights(value.to_str().unwrap_or(""))?;
+                selection = Some(Selection::Fixed(parse_weights(
+                    value.to_str().unwrap_or(""),
+                )?));
             }
             "--" => {
                 args.next();
@@ -79,7 +104,13 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<(), Error> {
             invalid("expected a query WAV and at least one candidate file or directory")
         })?;
     let query = fs::canonicalize(query)?;
-    let mut tracks = BTreeMap::from([(query.clone(), read_track(&query)?)]);
+    let seed = read_track(&query)?;
+    let weights = match selection {
+        Some(Selection::Fixed(weights)) => weights,
+        Some(Selection::Segment) => SimilarityWeights::for_segment(&seed),
+        None => SimilarityWeights::default(),
+    };
+    let mut tracks = BTreeMap::from([(query.clone(), seed)]);
     let mut candidates = BTreeSet::new();
     for input in args {
         collect_files(fs::canonicalize(input)?, &mut candidates)?;

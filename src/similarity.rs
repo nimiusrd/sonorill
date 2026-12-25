@@ -3,6 +3,10 @@
 use crate::{BAND_EDGES_HZ, Metrics, PITCH_CLASSES, Report, SECTIONS, SILENCE_PEAK};
 use std::collections::BTreeMap;
 
+// Sixth-beat resolution covers both binary and triplet divisions.
+const STEPS_PER_BEAT: usize = 6;
+const INTERVAL_BINS: usize = 4 * STEPS_PER_BEAT;
+
 /// Fixed-size summary for repeated comparisons, obtained from [Report::features].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TrackFeatures {
@@ -10,18 +14,45 @@ pub struct TrackFeatures {
     bands: [f64; BAND_EDGES_HZ.len()],
     chroma: Option<[f64; PITCH_CLASSES.len()]>,
     bpm: Option<f64>,
+    beat_count: usize,
+    intervals: Option<[f64; INTERVAL_BINS]>,
 }
 
 impl Report {
     /// Skip tracks whose peak never exceeds −60 dBFS.
     pub fn features(&self) -> Option<TrackFeatures> {
         let chroma = self.tonality.chroma;
-        (self.peak > SILENCE_PEAK).then_some(TrackFeatures {
+        (self.peak > SILENCE_PEAK).then(|| TrackFeatures {
             metrics: self.metrics,
             bands: self.spectrum.band_power,
             chroma: chroma.iter().any(|&p| p > 0.0).then_some(chroma),
             bpm: self.rhythm.bpm,
+            beat_count: self.rhythm.beat_frames.len(),
+            intervals: self.beat_intervals(),
         })
+    }
+
+    // Express gaps between observed beats in units of the estimated period.
+    // Split each vote across adjacent bins to tolerate small timing errors.
+    // Long rests share the final bin. No beat list is needed after this step.
+    fn beat_intervals(&self) -> Option<[f64; INTERVAL_BINS]> {
+        let bpm = self.rhythm.bpm?;
+        let beats = &self.rhythm.beat_frames;
+        if beats.len() < 2 {
+            return None;
+        }
+        let scale = bpm * STEPS_PER_BEAT as f64 / (60.0 * f64::from(self.sample_rate));
+        let mut bins = [0.0; INTERVAL_BINS];
+        for pair in beats.windows(2) {
+            let gap = pair[1].checked_sub(pair[0])? as f64 * scale;
+            let position = gap.min((INTERVAL_BINS - 1) as f64);
+            let i = position as usize;
+            bins[i] += 1.0 - position.fract();
+            if i + 1 < INTERVAL_BINS {
+                bins[i + 1] += position.fract();
+            }
+        }
+        Some(bins.map(|x| x / (beats.len() - 1) as f64))
     }
 }
 
@@ -34,7 +65,7 @@ pub struct SimilarityWeights {
     pub harmony: u16,
     /// BPM proximity (default 15).
     pub tempo: u16,
-    /// Pulse and density (default 10).
+    /// Pulse, density and relative beat intervals (default 10).
     pub rhythm: u16,
     /// Intensity (default 10).
     pub energy: u16,
@@ -52,18 +83,66 @@ impl SimilarityWeights {
         energy: 0,
         structure: 0,
     };
+
+    /// General-purpose balance used by [Default].
+    pub const BALANCED: Self = Self {
+        timbre: 30,
+        harmony: 20,
+        tempo: 15,
+        rhythm: 10,
+        energy: 10,
+        structure: 15,
+    };
+
+    /// Find another performance in a similar key and at a similar tempo.
+    pub const PERFORMANCE: Self = Self {
+        timbre: 5,
+        harmony: 40,
+        tempo: 40,
+        rhythm: 5,
+        energy: 5,
+        structure: 5,
+    };
+
+    /// Emphasize rhythmic feel across pieces, ignoring absolute pitch classes.
+    pub const STYLE: Self = Self {
+        timbre: 10,
+        harmony: 0,
+        tempo: 5,
+        rhythm: 55,
+        energy: 15,
+        structure: 15,
+    };
+
+    /// Match excerpts of the same recording. Put more weight on tempo when
+    /// the query contains at least 16 detected beats. Resolve this once for
+    /// the query so all candidates use the same weights.
+    pub const fn for_segment(query: &TrackFeatures) -> Self {
+        if query.beat_count < 16 {
+            Self {
+                timbre: 30,
+                harmony: 45,
+                tempo: 5,
+                rhythm: 5,
+                energy: 10,
+                structure: 5,
+            }
+        } else {
+            Self {
+                timbre: 20,
+                harmony: 35,
+                tempo: 30,
+                rhythm: 5,
+                energy: 10,
+                structure: 0,
+            }
+        }
+    }
 }
 
 impl Default for SimilarityWeights {
     fn default() -> Self {
-        Self {
-            timbre: 30,
-            harmony: 20,
-            tempo: 15,
-            rhythm: 10,
-            energy: 10,
-            structure: 15,
-        }
+        Self::BALANCED
     }
 }
 
@@ -78,7 +157,7 @@ pub struct Similarity {
     pub harmony: Option<f64>,
     /// Closeness on a log scale, if both tracks have BPM.
     pub tempo: Option<f64>,
-    /// Pulse regularity and density.
+    /// Pulse regularity, density and relative beat intervals when available.
     pub rhythm: f64,
     /// Overall intensity.
     pub energy: f64,
@@ -112,7 +191,11 @@ impl TrackFeatures {
             .bpm
             .zip(other.bpm)
             .map(|(x, y)| (1.0 - (x.log2() - y.log2()).abs()).max(0.0));
-        let rhythm = 1.0 - 0.7 * (a.rhythm - b.rhythm).abs() - 0.3 * (a.density - b.density).abs();
+        let pulse = 1.0 - 0.7 * (a.rhythm - b.rhythm).abs() - 0.3 * (a.density - b.density).abs();
+        let rhythm = match (&self.intervals, &other.intervals) {
+            (Some(x), Some(y)) => 0.6 * overlap(x, y) + 0.4 * pulse,
+            _ => pulse,
+        };
         let energy = 1.0 - (a.energy - b.energy).abs();
         let contour = distance(&a.level_contour, &b.level_contour) / SECTIONS as f64;
         let structure = 1.0

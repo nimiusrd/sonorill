@@ -262,10 +262,16 @@ fn cli_search_recurses_deduplicates_and_skips_unusable_candidates() {
             .unwrap()
     };
     let result = search(&[], &query);
+    let profiles = ["balanced", "performance", "style", "segment"]
+        .map(|name| search(&["--profile", name, "--limit", "1"], &query));
     let missing = search(&["--weights", "tempo=1"], &query);
     let quiet = search(&[], &silent);
     fs::remove_dir_all(&root).unwrap();
     assert!(result.status.success());
+    for output in profiles {
+        assert!(output.status.success());
+        assert_eq!(output.stdout, result.stdout);
+    }
     let json = String::from_utf8(result.stdout).unwrap();
     assert_eq!(json.matches("\"path\"").count(), 1);
     assert!(json.contains("同じ 音.WAV"));
@@ -287,6 +293,7 @@ fn cli_search_recurses_deduplicates_and_skips_unusable_candidates() {
 fn cli_rejects_invalid_search_options_before_reading_files() {
     for (option, value, reason) in [
         ("--limit", "0", "positive limit"),
+        ("--profile", "other", "expected profile"),
         ("--weights", "bass=2", "unknown weight"),
         ("--weights", "tempo=0", "positive"),
         ("--weights", "tempo=2,tempo=1", "duplicate"),
@@ -298,5 +305,23 @@ fn cli_rejects_invalid_search_options_before_reading_files() {
             .unwrap();
         assert!(!out.status.success() && out.stdout.is_empty());
         assert!(String::from_utf8(out.stderr).unwrap().contains(reason));
+    }
+}
+
+#[test]
+fn cli_rejects_conflicting_or_repeated_search_profiles() {
+    for flags in [
+        ["--profile", "style", "--weights", "timbre=1"],
+        ["--weights", "timbre=1", "--profile", "segment"],
+        ["--profile", "balanced", "--profile", "performance"],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_sonorill"))
+            .arg("--similar")
+            .args(flags)
+            .args(["query.wav", "album"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert!(String::from_utf8(out.stderr).unwrap().contains("only once"));
     }
 }

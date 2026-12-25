@@ -40,29 +40,53 @@ target/release/sonorill - < track.wav
 
 ## Find similar tracks
 
-Give the query WAV first, followed by files or directories. The second
-example gives tempo three times as much weight as timbre.
+Give the query WAV first, followed by files or directories. Choose a
+profile for the task or set individual weights with `--weights`.
 
 ```sh
 target/release/sonorill --similar --limit 5 track.wav ./music
+target/release/sonorill --similar --profile style --limit 5 track.wav ./music
 target/release/sonorill --similar --weights tempo=3,timbre=1 track.wav a.wav b.wav
 ```
+
+| `--profile` | Rust API on `SimilarityWeights` | Use case |
+| --- | --- | --- |
+| `balanced` (default) | `BALANCED` | General music search |
+| `performance` | `PERFORMANCE` | Other performances in a similar key and tempo |
+| `style` | `STYLE` | Different pieces with a similar rhythmic feel |
+| `segment` | `for_segment(&query)` | Other excerpts of the same recording |
+
+For example, pass `SimilarityWeights::STYLE` as the last argument to
+`find_similar`. Profiles only change the weights. You can reuse the same
+features across profiles. The style profile ignores absolute chroma. It
+does not classify genres. Performance search can miss transposed covers.
 
 The JSON `matches` array contains up to ten results by default, ordered by
 descending `score` and then by absolute `path`. Each result includes the
 individual scores in `components`. A score closer to 1 means a closer match.
 
-| Component | Default weight | Features compared |
-| --- | ---: | --- |
-| `timbre` | 30 | Seven-band power overlap, brightness and bass fraction |
-| `harmony` | 20 | Chroma overlap, without transposition |
-| `tempo` | 15 | Log BPM ratio, scoring 1 at equal speed and 0 at half or double speed and beyond |
-| `rhythm` | 10 | Pulse regularity and density |
-| `energy` | 10 | Overall intensity |
-| `structure` | 15 | Level contour, dynamics, contrast and complexity |
+| Component | Balanced | Performance | Style | Segment | Features compared |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `timbre` | 30 | 5 | 10 | 30 / 20 | Seven-band power overlap, brightness and bass fraction |
+| `harmony` | 20 | 40 | 0 | 45 / 35 | Chroma overlap, without transposition |
+| `tempo` | 15 | 40 | 5 | 5 / 30 | Log BPM ratio, scoring 1 at equal speed and 0 at half or double speed and beyond |
+| `rhythm` | 10 | 5 | 55 | 5 | Pulse regularity, density and relative beat intervals |
+| `energy` | 10 | 5 | 15 | 10 | Overall intensity |
+| `structure` | 15 | 5 | 15 | 5 / 0 | Level contour, dynamics, contrast and complexity |
 
-With `--weights`, use integers from 0 to 65535 and at least one positive
-weight. Omitted weights become zero. Missing BPM or chroma in either track
+The two segment weights apply to queries with fewer than 16 detected beats
+and to queries with 16 or more, respectively. Resolve the weights once per
+query with `SimilarityWeights::for_segment(&query)`. All candidates then
+use those weights.
+
+If both tracks have detected beats, 60% of the rhythm score measures the
+overlap of their beat interval distributions. Timing is relative to each
+track's tempo, in steps of one sixth of a beat. The remaining 40% compares
+regularity and density. With missing beats these two features carry all of
+the rhythm weight.
+
+Use either `--profile` or `--weights` once. Custom weights take integers
+from 0 to 65535 and require at least one positive weight. Omitted weights become zero. Missing BPM or chroma in either track
 gives a `null` component. The score is the weighted mean of available
 components. Candidates with no comparable weighted features are omitted.
 

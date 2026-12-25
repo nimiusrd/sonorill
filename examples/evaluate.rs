@@ -59,8 +59,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Rank before filtering by the evaluation split. No labels enter find_similar.
     let default = SimilarityWeights::default();
-    let profiles = [
+    let fixed = [
         ("default", default),
+        ("performance", SimilarityWeights::PERFORMANCE),
+        ("style", SimilarityWeights::STYLE),
         (
             "timbre_only",
             SimilarityWeights {
@@ -113,11 +115,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ];
     for query in 0..count {
         write!(output, "{{")?;
-        for (i, (name, weights)) in profiles.iter().enumerate() {
+        let segment = tracks
+            .get(&query)
+            .map_or(default, SimilarityWeights::for_segment);
+        let profiles = fixed.iter().copied().chain([("segment", segment)]);
+        for (i, (name, weights)) in profiles.enumerate() {
             if i > 0 {
                 write!(output, ",")?;
             }
-            let hits = find_similar(&tracks, &query, count, *weights);
+            let hits = find_similar(&tracks, &query, count, weights);
             let order: Vec<_> = hits.iter().map(|hit| *hit.id).collect();
             write!(output, "\"{name}\":{order:?}")?;
         }
