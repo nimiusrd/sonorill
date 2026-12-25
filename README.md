@@ -167,10 +167,12 @@ which may be a harmonic of the perceived pitch.
 
 The library exposes `report.rhythm.bpm`, `report.rhythm.confidence` and
 `report.rhythm.beat_frames` when analysis finishes. The [detector](src/rhythm.rs)
-looks for sudden rises in three frequency bands every 10 ms. Repeated onset
-intervals vote for a tempo. The tracker then links attacks close to that pulse,
-allowing timing variations and gaps. It reports observed beats only, so a
-missing hit or a long rest can leave a gap in the list.
+measures increases in the short-time spectrum about every 10 ms. It sums
+small groups of input frames at high sample rates, retaining peak positions
+in the original PCM. The [tracker](src/rhythm/pulse.rs) scores recurring
+attack intervals over up to eight beats, then follows shifts in beat phase.
+Only observed attacks can become beats. A missing hit or a long rest can
+leave a gap in the list.
 
 At least four aligned attacks are required. Very quiet or unmetered audio may
 yield no estimate. The score measures repetition and has no probability
@@ -193,7 +195,7 @@ The [chroma extractor](src/tonality.rs) interpolates spectral peaks between
 FFT bins and groups notes from A1 through A7 by pitch class, using equal
 temperament with A4 at 440 Hz. At input rates of 22,050 Hz or higher, a
 low-pass filter and decimation improve low-note resolution for chroma.
-The spectrum and beat detector still use the original sample rate.
+The full-band spectrum uses the original sample rate.
 
 The estimator compares the normalized track chroma with
 [major and minor key profiles](https://rnhart.net/articles/key-finding/)

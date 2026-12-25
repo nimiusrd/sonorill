@@ -1,6 +1,9 @@
 //! Extract sparse attacks as PCM arrives, then look for recurring intervals
 //! and select a sequence of observed attacks when the track ends.
 
+mod pulse;
+
+use crate::spectrum::Fft;
 use crate::{SILENCE_PEAK, Spectrum};
 use std::f64::consts::TAU;
 
@@ -11,112 +14,165 @@ const MIN_BEATS: usize = 4;
 pub struct Rhythm {
     /// Representative tempo in beats per minute (40–240), if supported by the input.
     pub bpm: Option<f64>,
-    /// Relative periodicity from 0 to 1. Zero means no accepted tempo.
+    /// Relative periodicity from 0 to 1.0 Zero means no accepted tempo.
     pub confidence: f64,
     /// Detected beats in ascending order, in zero-based PCM frames.
     /// Divide by the sample rate for seconds. Missing beats are not synthesized.
     pub beat_frames: Vec<u64>,
 }
 
-#[derive(Default)]
-struct Filter {
-    low: f64,
-    mid_low: f64,
-}
-
 struct Onset {
     frame: u64,
     strength: f64,
+    peak: f32,
 }
 
 pub(crate) struct RhythmAnalyzer {
     rate: u32,
-    hop: u32,
-    filters: Vec<Filter>,
-    low_coeff: f64,
-    mid_coeff: f64,
-    energy: [f64; 3],
-    history: [[f64; 3]; 5],
-    peak: f32,
-    peak_frame: u64,
-    filled: u32,
+    channels: usize,
+    stride: u32,
+    subframe: u32,
+    filled: usize,
+    hop: usize,
+    samples: Vec<f64>,
+    peaks: Vec<(f32, u64)>,
+    window: Vec<f64>,
+    fft: Fft,
+    power: Vec<f64>,
+    previous: Vec<f64>,
+    history: [f64; 5],
     onsets: Vec<Onset>,
 }
 
 impl RhythmAnalyzer {
     pub(crate) fn new(rate: u32, channels: u16) -> Self {
-        let coefficient = |hz: f64| 1.0 - (-TAU * hz / f64::from(rate)).exp();
+        let channels = usize::from(channels);
+        // Sum short blocks per channel for the transient detector only.
+        // Use a ~10 ms hop with a centered Hann window and retain the
+        // original PCM position of each block's peak for reporting.
+        let stride = (rate / 11_025).max(1);
+        let hop = (f64::from(rate) / f64::from(stride) / 100.0)
+            .round()
+            .max(2.0) as usize;
+        let n = (2 * hop).next_power_of_two();
         Self {
             rate,
-            hop: (f64::from(rate) / 100.0).round().max(1.0) as u32,
-            filters: (0..channels).map(|_| Filter::default()).collect(),
-            low_coeff: coefficient(180.0),
-            mid_coeff: coefficient(2_000.0),
-            energy: [0.0; 3],
-            history: [[0.0; 3]; 5],
-            peak: 0.0,
-            peak_frame: 0,
-            filled: 0,
+            channels,
+            stride,
+            subframe: 0,
+            filled: n / 2,
+            hop,
+            samples: vec![0.0; n * channels],
+            peaks: vec![(0.0, 0); n],
+            window: (0..n)
+                .map(|i| 0.5 - 0.5 * (TAU * i as f64 / n as f64).cos())
+                .collect(),
+            fft: Fft::new(n),
+            power: vec![0.0; n / 2 + 1],
+            previous: vec![0.0; n / 2 + 1],
+            history: [0.0; 5],
             onsets: Vec::new(),
         }
     }
 
-    pub(crate) fn push(&mut self, samples: &[f32], peak: f32, frame: u64) {
-        // Independent channel filters preserve opposite-polarity transients.
-        for (filter, &sample) in self.filters.iter_mut().zip(samples) {
-            let x = f64::from(sample);
-            filter.low += self.low_coeff * (x - filter.low);
-            filter.mid_low += self.mid_coeff * (x - filter.mid_low);
-            self.energy[0] += filter.low.powi(2);
-            self.energy[1] += (filter.mid_low - filter.low).powi(2);
-            self.energy[2] += (x - filter.mid_low).powi(2);
+    pub(crate) fn push(&mut self, frame: &[f32], peak: f32, index: u64) {
+        let offset = self.filled * self.channels;
+        for (sum, &sample) in self.samples[offset..].iter_mut().zip(frame) {
+            *sum += f64::from(sample);
         }
-        if peak > self.peak {
-            self.peak = peak;
-            self.peak_frame = frame;
+        if peak > self.peaks[self.filled].0 {
+            self.peaks[self.filled] = (peak, index);
         }
-        self.filled += 1;
-        if self.filled == self.hop {
-            self.end_hop();
+        self.subframe += 1;
+        if self.subframe == self.stride {
+            self.subframe = 0;
+            self.filled += 1;
+            if self.filled == self.window.len() {
+                self.analyze_window();
+            }
         }
     }
 
-    fn end_hop(&mut self) {
-        // Positive changes in three bands over ~10 ms, relative to the
-        // strongest of the previous five hops. Suppress small fluctuations.
-        let levels = self.energy.map(f64::sqrt);
-        let mut strength = 0.0;
-        for (i, level) in levels.iter().enumerate() {
-            let recent = self.history.iter().map(|h| h[i]).fold(0.0, f64::max);
-            strength += (level - recent * 1.15).max(0.0);
+    fn analyze_window(&mut self) {
+        let n = self.window.len();
+        self.power.fill(0.0);
+        for ch in 0..self.channels {
+            let input = self
+                .samples
+                .chunks_exact(self.channels)
+                .zip(&self.window)
+                .map(|(samples, w)| samples[ch] * w);
+            self.fft.add_power(input, &mut self.power);
         }
+        // Compress magnitude before taking positive differences. Compare
+        // with the strongest previous neighbor to tolerate small pitch shifts.
+        let mut strongest = 0.0_f64;
+        for x in &mut self.power {
+            *x = x.sqrt().sqrt();
+            strongest = strongest.max(*x);
+        }
+        let flux: f64 = self
+            .previous
+            .windows(3)
+            .zip(&self.power[1..])
+            .map(|(band, &value)| (value - band[0].max(band[1]).max(band[2])).max(0.0))
+            .sum();
+        // Zero padding at a cut can create broadband energy without an attack.
+        let tail = self.filled < n
+            && self.power.iter().map(|v| v.powi(4)).sum::<f64>()
+                < self.previous.iter().map(|v| v.powi(4)).sum::<f64>();
+        std::mem::swap(&mut self.previous, &mut self.power);
+        // Suppress the recent noise floor and small changes in steady tones.
+        let background = self.history.iter().sum::<f64>() / self.history.len() as f64;
+        let strength = (flux - 0.7 * background).max(0.0);
         self.history.rotate_left(1);
-        self.history[4] = levels;
-        if strength > 0.0 && self.peak > SILENCE_PEAK {
-            let onset = Onset {
-                frame: self.peak_frame,
-                strength,
-            };
-            // Keep a single attack for each short burst.
-            let separation = (u64::from(self.rate) * 70).div_ceil(1000);
-            match self.onsets.last_mut() {
-                Some(last) if onset.frame - last.frame < separation => {
-                    if onset.strength > last.strength {
-                        *last = onset;
-                    }
-                }
-                _ => self.onsets.push(onset),
-            }
+        self.history[self.history.len() - 1] = flux;
+        if !tail && strength > 0.16 * strongest {
+            self.record_attack(strength);
         }
-        self.energy = [0.0; 3];
-        self.peak = 0.0;
-        self.filled = 0;
+
+        self.samples.copy_within(self.hop * self.channels.., 0);
+        self.samples[(n - self.hop) * self.channels..].fill(0.0);
+        self.peaks.copy_within(self.hop.., 0);
+        self.peaks[n - self.hop..].fill((0.0, 0));
+        self.filled = self.filled.saturating_sub(self.hop);
+    }
+
+    fn record_attack(&mut self, strength: f64) {
+        let n = self.window.len();
+        let (peak, frame) = self.peaks[n / 2 - self.hop..n / 2 + self.hop]
+            .iter()
+            .copied()
+            .fold((0.0, 0), |best, x| if x.0 > best.0 { x } else { best });
+        if peak <= SILENCE_PEAK {
+            return;
+        }
+        // Merge consecutive responses within 60 ms of the same attack.
+        let strength = strength * f64::from(peak).sqrt().sqrt();
+        let separation = (u64::from(self.rate) * 60).div_ceil(1000);
+        let onset = Onset {
+            frame,
+            strength,
+            peak,
+        };
+        match self.onsets.last_mut() {
+            Some(last) if frame - last.frame < separation => {
+                if strength > last.strength {
+                    *last = onset;
+                }
+            }
+            _ => self.onsets.push(onset),
+        }
     }
 
     pub(crate) fn finish(mut self, spectrum: &Spectrum) -> (Rhythm, usize) {
-        if self.filled > 0 {
-            self.end_hop();
+        if self.subframe > 0 {
+            self.filled += 1;
         }
+        while self.filled > self.window.len() / 2 - self.hop {
+            self.analyze_window();
+        }
+
         // Near DC or Nyquist the carrier itself can look like repeated
         // attacks in a short energy envelope.
         let nyquist = f64::from(self.rate) / 2.0;
@@ -132,160 +188,23 @@ impl RhythmAnalyzer {
         // Scale by the 90th percentile and compress dynamics so a softer
         // snare between strong kicks can still support the faster pulse.
         let mut strengths: Vec<_> = self.onsets.iter().map(|o| o.strength).collect();
+        let max = strengths.iter().copied().fold(0.0, f64::max);
+        let strong = strengths.iter().filter(|&&v| v > 0.1 * max).count();
+        if strong < MIN_BEATS {
+            return (Rhythm::default(), strong);
+        }
         let index = (strengths.len() - 1) * 9 / 10;
         let scale = *strengths.select_nth_unstable_by(index, f64::total_cmp).1;
         self.onsets.retain_mut(|onset| {
-            onset.strength = (onset.strength / scale).min(1.0).powf(0.7);
-            onset.strength >= 0.16
+            onset.strength = (onset.strength / scale).min(1.0).sqrt();
+            onset.strength >= 0.10
         });
 
         // Even aperiodic attacks contribute to activity and density.
-        let rhythm = estimate_period(&self.onsets, self.rate)
-            .map(|(period, confidence)| track_beats(&self.onsets, self.rate, period, confidence))
-            .unwrap_or_default();
-        (rhythm, self.onsets.len())
-    }
-}
-
-// Periods in milliseconds. The histogram is a sparse autocorrelation of the
-// onset strengths. Only pairs within three of the longest periods can vote.
-const MIN_PERIOD: usize = 250;
-const MAX_PERIOD: usize = 1500;
-const RADIUS: usize = 30;
-
-fn estimate_period(onsets: &[Onset], rate: u32) -> Option<(f64, f64)> {
-    if onsets.len() < MIN_BEATS {
-        return None;
-    }
-    let mut histogram = vec![0.0; MAX_PERIOD * 3 + RADIUS + 1];
-    let mut energy = 0.0;
-    for (i, onset) in onsets.iter().enumerate() {
-        energy += onset.strength.powi(2);
-        for prev in onsets[..i].iter().rev() {
-            let ms = (onset.frame - prev.frame) as f64 * 1000.0 / f64::from(rate);
-            let Some(bin) = histogram.get_mut(ms.round() as usize) else {
-                break;
-            };
-            *bin += onset.strength * prev.strength;
-        }
-    }
-
-    // Tolerate small timing variations and look for reinforcement two and
-    // three beats later. Compare with the background to reject random peaks.
-    let support = |ms: usize| {
-        histogram[ms - RADIUS..=ms + RADIUS]
-            .iter()
-            .enumerate()
-            .map(|(i, count)| count * (1.0 - (i.abs_diff(RADIUS) as f64 / RADIUS as f64).powi(2)))
-            .sum::<f64>()
-    };
-    let score = |p| (support(p) + 0.5 * support(2 * p) + 0.25 * support(3 * p)) / (1.75 * energy);
-    let mut best = MIN_PERIOD;
-    let mut peak = 0.0;
-    let mut sum = 0.0;
-    for p in MIN_PERIOD..=MAX_PERIOD {
-        let value = score(p);
-        sum += value;
-        if value > peak {
-            peak = value;
-            best = p;
-        }
-    }
-    let background = sum / (MAX_PERIOD - MIN_PERIOD + 1) as f64;
-    // Accents every two or three beats can outscore the individual beats.
-    // Prefer a subdivision only when its support is close to the peak.
-    for divisor in [3, 2] {
-        let shorter = (best + divisor / 2) / divisor;
-        if shorter >= MIN_PERIOD && score(shorter) >= 0.92 * peak {
-            best = shorter;
-            break;
-        }
-    }
-    let confidence = ((score(best) - background) / (1.0 - background).max(0.01)).clamp(0.0, 1.0);
-    (confidence >= 0.22).then_some((best as f64 * f64::from(rate) / 1000.0, confidence))
-}
-
-struct Link {
-    score: f64,
-    previous: Option<usize>,
-}
-
-fn track_beats(onsets: &[Onset], rate: u32, period: f64, confidence: f64) -> Rhythm {
-    // Dynamic programming over actual attacks. Reward strength and timing,
-    // allowing a missing pulse without inventing a beat in the gap.
-    let tolerance = (period * 0.12).min(f64::from(rate) * 0.065);
-    let max_gap = 2.0 * period + tolerance;
-    let mut links = Vec::<Link>::with_capacity(onsets.len());
-    let mut beats = Vec::new();
-    let mut elapsed = 0;
-    let mut intervals = 0;
-    let mut start = 0;
-    while start < onsets.len() {
-        // Once the best chain can no longer reach the next onset, commit
-        // it and reconsider the remaining attacks as a new passage.
-        let mut best = start;
-        links.truncate(start);
-        for (i, onset) in onsets.iter().enumerate().skip(start) {
-            if (onset.frame - onsets[best].frame) as f64 > max_gap {
-                break;
-            }
-            let mut link = Link {
-                score: onset.strength,
-                previous: None,
-            };
-            for j in (start..i).rev() {
-                let gap = (onset.frame - onsets[j].frame) as f64;
-                if gap > max_gap {
-                    break;
-                }
-                let steps = (gap / period).round();
-                let error = (gap - steps * period) / tolerance;
-                if steps < 1.0 || error.abs() > 1.0 {
-                    continue;
-                }
-                let score = links[j].score + onset.strength - error.powi(2) - 0.5 * (steps - 1.0);
-                if score > link.score {
-                    link = Link {
-                        score,
-                        previous: Some(j),
-                    };
-                }
-            }
-            links.push(link);
-            if links[i].score > links[best].score {
-                best = i;
-            }
-        }
-
-        let offset = beats.len();
-        let mut current = Some(best);
-        while let Some(i) = current {
-            beats.push(onsets[i].frame);
-            current = links[i].previous;
-        }
-        let run = &mut beats[offset..];
-        if run.len() >= MIN_BEATS {
-            run.reverse();
-            for pair in run.windows(2) {
-                let gap = pair[1] - pair[0];
-                elapsed += gap;
-                intervals += (gap as f64 / period).round() as u64;
-            }
-        } else {
-            beats.truncate(offset);
-        }
-        start = best + 1;
-    }
-
-    if beats.is_empty() {
-        return Rhythm::default();
-    }
-    // Use the original frame positions for sub-millisecond precision.
-    // Only within-run gaps contribute, so long rests don't slow the estimate.
-    let bpm = 60.0 * f64::from(rate) * intervals as f64 / elapsed as f64;
-    Rhythm {
-        bpm: Some(bpm.clamp(40.0, 240.0)),
-        confidence,
-        beat_frames: beats,
+        let rhythm = pulse::detect(&self.onsets, self.rate);
+        (
+            rhythm,
+            self.onsets.iter().filter(|o| o.strength >= 0.45).count(),
+        )
     }
 }

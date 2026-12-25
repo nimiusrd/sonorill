@@ -140,3 +140,56 @@ fn cli_distinguishes_rhythmic_and_tonal_demos() {
     assert!(tone.contains("\"tempo_confidence\": 0,"));
     assert!(tone.contains("\"beat_frames\": [],"));
 }
+
+#[test]
+fn four_attacks_at_tempo_limits_keep_the_last_pcm_frame() {
+    for (rate, bpm) in [(8_000, 40), (44_100, 240), (192_000, 240)] {
+        let step = u64::from(rate) * 60 / bpm;
+        let frames = [37, 37 + step, 37 + 2 * step, 37 + 3 * step];
+        let rhythm = analyze(rate, &impulses(&frames));
+        assert_eq!(rhythm.beat_frames, frames);
+        assert_eq!(rhythm.bpm, Some(bpm as f64));
+    }
+}
+
+#[test]
+fn fading_in_a_low_tone_does_not_create_a_pulse() {
+    for (rate, hz) in [(8_000, 20.0), (11_025, 55.0), (48_000, 65.4)] {
+        let audio: Vec<_> = (0..4 * rate)
+            .map(|i| {
+                let t = f64::from(i) / f64::from(rate);
+                let value = (TAU * hz * t).sin() * (2.0 * t).min(1.0);
+                (value * 14_000.0).trunc() as f32 / 32_768.0
+            })
+            .collect();
+        assert_eq!(analyze(rate, &audio), Rhythm::default(), "{rate}, {hz}");
+    }
+}
+
+#[test]
+fn irregular_impulses_and_steady_noise_have_no_representative_bpm() {
+    let mut seed = 17_u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        seed
+    };
+    let noise: Vec<_> = (0..80_000)
+        .map(|_| (next() as i32) as f32 / i32::MAX as f32)
+        .collect();
+    let mut frames = vec![0];
+    for _ in 0..60 {
+        frames.push(frames.last().unwrap() + 640 + u64::from(next() % 6_560));
+    }
+    assert_eq!(analyze(8_000, &noise), Rhythm::default());
+    assert_eq!(analyze(8_000, &impulses(&frames)), Rhythm::default());
+}
+
+#[test]
+fn phase_can_shift_after_a_rest_without_inserting_clicks() {
+    let mut frames: Vec<_> = (0..24).map(|i| 500 + i * 4_000).collect();
+    let restart = frames.last().unwrap() + 34_000;
+    frames.extend((0..8).map(|i| restart + i * 4_000));
+    let rhythm = analyze(8_000, &impulses(&frames));
+    assert_eq!(rhythm.bpm, Some(120.0));
+    assert_eq!(rhythm.beat_frames, frames);
+}

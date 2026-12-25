@@ -26,13 +26,13 @@ struct Complex {
     im: f64,
 }
 
-struct Fft {
+pub(crate) struct Fft {
     roots: Vec<Complex>,
     values: Vec<Complex>,
 }
 
 impl Fft {
-    fn new(n: usize) -> Self {
+    pub(crate) fn new(n: usize) -> Self {
         assert!(n.is_power_of_two() && n >= 2);
         let roots = (0..n / 2)
             .map(|k| {
@@ -75,7 +75,7 @@ impl Fft {
         &self.values
     }
 
-    fn add_power(&mut self, input: impl Iterator<Item = f64>, power: &mut [f64]) {
+    pub(crate) fn add_power(&mut self, input: impl Iterator<Item = f64>, power: &mut [f64]) {
         let nyquist = power.len() - 1;
         for (k, (sum, bin)) in power.iter_mut().zip(self.transform(input)).enumerate() {
             // DC and Nyquist have no negative-frequency partner.
