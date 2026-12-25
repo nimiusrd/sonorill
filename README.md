@@ -214,6 +214,10 @@ cargo tree --frozen -e all
 The dependency tree should contain only Sonorill. The test suite generates its
 own signals and WAV fixtures. Cargo forbids unsafe code in all targets.
 
+For results on real recordings and instructions for comparing releases, see
+[Evaluation on GuitarSet and local WAVs](evaluation/README.md). The optional
+evaluation uses Python's standard library for scoring. Audio stays local.
+
 ## License
 
 Licensed under either the [MIT License](LICENSE-MIT) or the

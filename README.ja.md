@@ -128,6 +128,10 @@ Rust では `report.tonality.chroma` に `sonorill::PITCH_CLASSES` の順で各�
 
 曲全体のクロマを [長調・短調のプロファイル](https://rnhart.net/articles/key-finding/) と照らし合わせ、12 の主音と組み合わせた 24 候補を比較します。200 ms 未満の入力、強い音名が 3 つに満たない場合、候補が拮抗している場合などは、クロマだけを返してキーの判定を見送ります。スコアは正解率を表しません。ハ長調とイ短調のような平行調は区別が難しく、曲中の転調は追跡しません。
 
+## 実録音での検証
+
+[GuitarSet での検証結果と再現方法](evaluation/README.ja.md)に、BPM・拍・キー・クロマと類似楽曲検索の評価をまとめています。手元の WAV を使った区間検索の検証もできます。採点用のスクリプトだけが Python の標準ライブラリを使います。
+
 ## ライセンス
 
 [MIT](LICENSE-MIT) または [Apache-2.0](LICENSE-APACHE) のいずれかを選択できます。
