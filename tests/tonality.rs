@@ -191,3 +191,52 @@ fn an_augmented_triad_with_unequal_levels_remains_ambiguous() {
     assert!(t.key.is_none(), "{t:?}");
     assert!(t.chroma[0] + t.chroma[4] + t.chroma[8] > 0.95);
 }
+
+#[test]
+fn pooled_chroma_normalizes_extreme_scales_and_rejects_bad_bins() {
+    assert_eq!(Tonality::from_chroma([0.0; 12]), Some(Tonality::default()));
+    for invalid in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut bins = [1.0; 12];
+        bins[11] = invalid;
+        assert!(Tonality::from_chroma(bins).is_none());
+    }
+    for gain in [f64::from_bits(1), 1.0, f64::MAX] {
+        let mut bins = [0.0; 12];
+        for note in [2, 5, 9] {
+            bins[note] = gain;
+        }
+        let result = Tonality::from_chroma(bins).unwrap();
+        assert_eq!(result.key.unwrap().to_string(), "D minor");
+        assert!((result.chroma[2] - 1.0 / 3.0).abs() < 1e-12);
+        assert!(result.confidence > 0.0 && result.confidence <= 1.0);
+    }
+}
+
+#[test]
+fn combining_incomplete_excerpts_can_resolve_a_key_but_ties_stay_unknown() {
+    let mut left = [0.0; 12];
+    let mut right = [0.0; 12];
+    left[0] = 1.0;
+    left[7] = 1.0;
+    right[4] = 1.0;
+    right[7] = 1.0;
+    for bins in [left, right] {
+        assert!(Tonality::from_chroma(bins).unwrap().key.is_none());
+    }
+    let combined = std::array::from_fn(|i| left[i] + right[i]);
+    let result = Tonality::from_chroma(combined).unwrap();
+    assert_eq!(result.key.unwrap().to_string(), "C major");
+
+    for mut bins in [
+        [1.0; 12],
+        [1., 0., 0., 0., 1., 0., 0., 0., 1., 0., 0., 0.],
+        [1., 0., 0., 1., 0., 0., 1., 0., 0., 1., 0., 0.],
+    ] {
+        for _ in 0..12 {
+            let report = Tonality::from_chroma(bins).unwrap();
+            assert!(report.key.is_none(), "{report:?}");
+            assert_eq!(report.confidence, 0.0);
+            bins.rotate_right(1);
+        }
+    }
+}

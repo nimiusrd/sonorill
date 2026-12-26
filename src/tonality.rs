@@ -48,6 +48,46 @@ pub struct Tonality {
     pub confidence: f64,
 }
 
+impl Tonality {
+    /// Normalize a distribution in [PITCH_CLASSES] order and estimate a key.
+    ///
+    /// Use this to pool chroma from disjoint excerpts. The caller chooses
+    /// how much each excerpt contributes. With PCM, prefer [crate::Analyzer],
+    /// which can also use co-occurring notes and the level of each window.
+    ///
+    /// A negative or non-finite bin returns `None`. A valid distribution can
+    /// still have no key. All-zero input gives [Tonality::default].
+    ///
+    /// ```
+    /// let bins = [2., 0., 0., 0., 1., 0., 0., 1., 0., 0., 0., 0.];
+    /// let tonality = sonorill::Tonality::from_chroma(bins).unwrap();
+    /// assert_eq!(tonality.key.unwrap().to_string(), "C major");
+    /// ```
+    pub fn from_chroma(bins: [f64; 12]) -> Option<Self> {
+        if bins.iter().any(|x| !x.is_finite() || *x < 0.0) {
+            return None;
+        }
+        // Scale first so even a sum of several f64::MAX bins stays finite.
+        let maximum = bins.iter().copied().fold(0.0, f64::max);
+        if maximum == 0.0 {
+            return Some(Self::default());
+        }
+        let scaled = bins.map(|x| x / maximum);
+        let sum = scaled.iter().sum::<f64>();
+        let chroma = scaled.map(|x| x / sum);
+        Some(Self::summarize(chroma, &chroma))
+    }
+
+    fn summarize(chroma: [f64; 12], roots: &[f64; 12]) -> Self {
+        let estimate = estimate_key(&chroma, roots);
+        Self {
+            chroma,
+            key: estimate.map(|(key, _)| key),
+            confidence: estimate.map_or(0.0, |(_, confidence)| confidence),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ChromaAccumulator {
     weights: [f64; 12],
@@ -123,19 +163,14 @@ impl ChromaAccumulator {
             return Tonality::default();
         }
         let chroma = self.weights.map(|x| x / total);
-        let mut result = Tonality {
-            chroma,
-            ..Tonality::default()
-        };
         // Keep chroma for short clips, but require at least 200 ms for a key.
         if frames < u64::from(rate).div_ceil(5) {
-            return result;
+            return Tonality {
+                chroma,
+                ..Tonality::default()
+            };
         }
-        if let Some((key, confidence)) = estimate_key(&chroma, &self.roots) {
-            result.key = Some(key);
-            result.confidence = confidence;
-        }
-        result
+        Tonality::summarize(chroma, &self.roots)
     }
 }
 
