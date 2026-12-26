@@ -2,8 +2,9 @@
 
 [日本語](README.ja.md)
 
-See [minor keys and retrieval across different works](relative-keys.md) and
-[key stability and alternate versions](key-stability.md) for newer results.
+See [short excerpts and retrieval across works](short-excerpts.md) for the latest results, including held-out players and works.
+Earlier reports cover [minor keys and retrieval across different works](relative-keys.md) and
+[key stability and alternate versions](key-stability.md).
 The comparison below describes the analyzer at commit `37513e0`.
 
 We compared `567ef8c` and `37513e0` on the same 360 microphone recordings from

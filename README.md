@@ -45,6 +45,7 @@ profile for the task or set individual weights with `--weights`.
 
 ```sh
 target/release/sonorill --similar --limit 5 track.wav ./music
+target/release/sonorill --similar --profile sound --limit 5 track.wav ./music
 target/release/sonorill --similar --profile style --limit 5 track.wav ./music
 target/release/sonorill --similar --weights tempo=3,timbre=1 track.wav a.wav b.wav
 ```
@@ -53,7 +54,8 @@ target/release/sonorill --similar --weights tempo=3,timbre=1 track.wav a.wav b.w
 | --- | --- | --- |
 | `balanced` (default) | `BALANCED` | General music search |
 | `performance` | `PERFORMANCE` | Other performances in a similar key and tempo |
-| `style` | `STYLE` | Different pieces with a similar rhythmic feel |
+| `sound` | `SOUND` | Other pieces with similar instrumentation or production |
+| `style` | `STYLE` | Other pieces with similar rhythm and level changes |
 | `segment` | `for_segment(&query)` | Other excerpts of the same recording |
 
 For example, pass `SimilarityWeights::STYLE` as the last argument to
@@ -65,25 +67,35 @@ The JSON `matches` array contains up to ten results by default, ordered by
 descending `score` and then by absolute `path`. Each result includes the
 individual scores in `components`. A score closer to 1 means a closer match.
 
-| Component | Balanced | Performance | Style | Segment | Features compared |
-| --- | ---: | ---: | ---: | ---: | --- |
-| `timbre` | 30 | 5 | 10 | 30 / 20 | Seven-band power overlap, brightness and bass fraction |
-| `harmony` | 20 | 40 | 0 | 45 / 35 | Chroma overlap, without transposition |
-| `tempo` | 15 | 40 | 5 | 5 / 30 | Log BPM ratio, scoring 1 at equal speed and 0 at half or double speed and beyond |
-| `rhythm` | 10 | 5 | 55 | 5 | Pulse regularity, density and relative beat intervals |
-| `energy` | 10 | 5 | 15 | 10 | Overall intensity |
-| `structure` | 15 | 5 | 15 | 5 / 0 | Level contour, dynamics, contrast and complexity |
+| Component | Balanced | Performance | Sound | Style | Segment | Features compared |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `timbre` | 30 | 5 | 65 | 15 | 30 / 20 | Changes in 24 bands, seven-band power overlap, brightness and bass fraction |
+| `harmony` | 20 | 40 | 5 | 0 | 45 / 35 | Chroma overlap, without transposition |
+| `tempo` | 15 | 40 | 5 | 10 | 5 / 30 | Log BPM ratio, scoring 1 at equal speed and 0 at half or double speed and beyond |
+| `rhythm` | 10 | 5 | 10 | 25 | 5 | Repeated attacks, pulse regularity, density and relative beat intervals |
+| `energy` | 10 | 5 | 10 | 15 | 10 | Overall intensity |
+| `structure` | 15 | 5 | 5 | 35 | 5 / 0 | Level contour, dynamics, contrast and complexity |
 
 The two segment weights apply to queries with fewer than 16 detected beats
 and to queries with 16 or more, respectively. Resolve the weights once per
 query with `SimilarityWeights::for_segment(&query)`. All candidates then
 use those weights.
 
-If both tracks have detected beats, 60% of the rhythm score measures the
-overlap of their beat interval distributions. Timing is relative to each
-track's tempo, in steps of one sixth of a beat. The remaining 40% compares
-regularity and density. With missing beats these two features carry all of
-the rhythm weight.
+For `timbre`, compare how much the relative amplitudes of 24 bands change
+between FFT windows. This contributes up to 75% of the score. When both
+signals change very little, spectral balance carries more weight. The hop
+is 2,048 frames, so differences in sample rate can affect this comparison.
+
+For `rhythm`, start with 60% beat interval overlap and 40% pulse regularity
+and density. Measure intervals in sixths of each track's beat. If beats
+are missing, use regularity and density for the base score. When onset
+correlations are available for both tracks, differences at lags of about
+10–360 ms reduce the score. This comparison works even without a BPM.
+
+In Rust, `report.texture` contains two fixed-size measurements, `spectral_change`
+and `onset_correlation`. Each is `None` when unavailable and is then skipped
+in comparisons. If constructing `Report` with a struct literal, add
+`texture: Default::default()`. The CLI JSON fields are unchanged.
 
 Use either `--profile` or `--weights` once. Custom weights take integers
 from 0 to 65535 and require at least one positive weight. Omitted weights become zero. Missing BPM or chroma in either track
@@ -95,6 +107,34 @@ and skipping symlinks within directories. Search uses UTF-8 paths, excludes
 the query and analyzes each distinct path once per invocation. Silent and
 unreadable candidate files produce warnings on stderr. A failed query or
 missing input path stops the search.
+
+### Exclude other recordings of the same piece
+
+Supply a work ID for each recording with `--work-map`. In this example,
+the search skips `a-live.wav` and keeps the better match of `b.wav` and
+`b-alt.wav`. The limit applies after grouping.
+
+```sh
+target/release/sonorill --similar --work-map works.tsv --profile sound --limit 5 music/a.wav music
+```
+
+```text
+work	wav
+w1	music/a.wav
+w1	music/a-live.wav
+w2	music/b.wav
+w2	music/b-alt.wav
+```
+
+Use a UTF-8 file with the two headers shown above and literal tabs between
+fields. Paths can be absolute or relative to the map. Each file must exist
+and may appear only once. The map never adds files to the search. Each
+unlisted file counts as a separate work.
+
+In Rust, map each recording ID to its work with
+`find_similar_by_work(&tracks, &query, 5, SimilarityWeights::SOUND, |id| work_ids[id])`.
+This example assumes a copyable work ID for every recording. Ordinary
+search excludes only the query ID.
 
 ## Use the library
 
@@ -248,6 +288,13 @@ so G versus A helps distinguish them. A short excerpt may end on a different
 chord from the recording. The key adjustment leaves the reported chroma
 and search features unchanged.
 
+For excerpts under eight seconds with at least four prominent pitch classes,
+the estimator also looks for simultaneous minor thirds and perfect fifths.
+It favors the original profile and cadence when the number of active pitch
+classes stays nearly constant. This adjustment tapers from six seconds to
+zero at eight seconds. A passage can be in a different key from the whole
+piece. Analyze the full recording when you need its global key.
+
 For an existing histogram, `Tonality::from_chroma(bins)` normalizes twelve
 nonnegative finite values in C-to-B order. It returns `None` for invalid
 input. Silence and ambiguous distributions give a valid result with no key.
@@ -287,6 +334,10 @@ cargo tree --frozen -e all
 
 The dependency tree should contain only Sonorill. The test suite generates its
 own signals and WAV fixtures. Cargo forbids unsafe code in all targets.
+
+[Short excerpts and retrieval across works](evaluation/short-excerpts.md)
+covers relative-key errors on 3–10 second excerpts and the `sound` and
+`style` profiles, including held-out players and works.
 
 [Minor keys, relative keys and retrieval across different works](evaluation/relative-keys.md)
 compares exact keys, relative-key errors and abstentions. The search evaluation
