@@ -304,6 +304,36 @@ fn cli_search_recurses_deduplicates_and_skips_unusable_candidates() {
 }
 
 #[test]
+fn cli_arrangement_matches_explicit_weights_on_different_recordings() {
+    let root = std::env::temp_dir().join(format!("sonorill-arrangement-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let query = root.join("query.wav");
+    let other = root.join("other.wav");
+    let fmt = format(1, 1, 8);
+    fs::write(&query, wav(&fmt, &[192; 4410])).unwrap();
+    fs::write(&other, wav(&fmt, &[96, 160, 112, 144].repeat(2205))).unwrap();
+    let search = |options: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_sonorill"))
+            .arg("--similar")
+            .args(options)
+            .arg(&query)
+            .arg(&other)
+            .output()
+            .unwrap()
+    };
+    let preset = search(&["--profile", "arrangement"]);
+    let explicit = search(&[
+        "--weights",
+        "timbre=5,harmony=40,tempo=5,rhythm=10,energy=5,structure=35",
+    ]);
+    let balanced = search(&[]);
+    fs::remove_dir_all(&root).unwrap();
+    assert!(preset.status.success() && explicit.status.success() && balanced.status.success());
+    assert_eq!(preset.stdout, explicit.stdout);
+    assert_ne!(preset.stdout, balanced.stdout);
+}
+
+#[test]
 fn cli_work_map_excludes_the_query_work_and_keeps_one_hit_per_other_work() {
     let root = std::env::temp_dir().join(format!("sonorill-works-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
