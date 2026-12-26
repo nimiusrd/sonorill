@@ -10,6 +10,7 @@ const INTERVAL_BINS: usize = 4 * STEPS_PER_BEAT;
 /// Fixed-size summary for repeated comparisons, obtained from [Report::features].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TrackFeatures {
+    duration: f64,
     metrics: Metrics,
     texture: Texture,
     // Cache the sorted bands and both normalizers once per recording.
@@ -37,6 +38,7 @@ impl Report {
                 .as_ref()
                 .map_or(0.0, |v| v.iter().map(|x| x.abs()).sum());
             TrackFeatures {
+                duration: self.duration_seconds(),
                 metrics: self.metrics,
                 texture: self.texture,
                 ranked_change,
@@ -190,7 +192,8 @@ pub struct Similarity {
     pub rhythm: f64,
     /// Overall intensity.
     pub energy: f64,
-    /// Level contour, dynamics, contrast and complexity.
+    /// Level contour, dynamics, contrast and complexity. Contour order fades
+    /// out when the shorter recording spans fewer than two sections of the longer.
     pub structure: f64,
 }
 
@@ -258,12 +261,25 @@ impl TrackFeatures {
             _ => rhythm,
         };
         let energy = 1.0 - (a.energy - b.energy).abs();
+        let contrast = (a.contrast - b.contrast).abs();
+        let complexity = (a.complexity - b.complexity).abs();
+        // If one excerpt fits within a section of the other recording, its
+        // contour cannot be aligned. Fade in positional comparisons over
+        // the next section, with the same result in either direction.
+        let span = SECTIONS as f64 * self.duration.min(other.duration);
+        let longer = self.duration.max(other.duration);
         let contour = distance(&a.level_contour, &b.level_contour) / SECTIONS as f64;
+        let shape = if span < 2.0 * longer {
+            let mix = (2.0 - span / longer).min(1.0);
+            contour + mix * (0.5 * (contrast + complexity) - contour)
+        } else {
+            contour
+        };
         let structure = 1.0
-            - 0.6 * contour
+            - 0.6 * shape
             - 0.15 * (a.dynamics - b.dynamics).abs()
-            - 0.15 * (a.contrast - b.contrast).abs()
-            - 0.1 * (a.complexity - b.complexity).abs();
+            - 0.15 * contrast
+            - 0.1 * complexity;
 
         let mut total = 0.0;
         let mut sum = 0.0;

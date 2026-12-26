@@ -488,3 +488,68 @@ fn help_lists_the_actual_balanced_weights() {
         w.timbre, w.harmony, w.tempo, w.rhythm, w.energy, w.structure
     )));
 }
+
+#[test]
+fn contour_alignment_fades_with_the_number_of_sections_an_excerpt_covers() {
+    let mut report = analyze(&tone(220.0));
+    let mut track = |rate: u32, seconds: u64, reverse: bool| {
+        report.frames = seconds * u64::from(rate);
+        report.sample_rate = rate;
+        report.metrics.level_contour = std::array::from_fn(|i| {
+            if (i < SECTIONS / 2) == reverse {
+                0.0
+            } else {
+                1.0
+            }
+        });
+        report.metrics.contrast = 1.0;
+        report.features().unwrap()
+    };
+    let weights = SimilarityWeights {
+        structure: 1,
+        ..SimilarityWeights::ZERO
+    };
+    // Each section takes four seconds. Reversing the shape changes no
+    // order-independent features. A sample-count ratio would give wrong scores.
+    let full = track(48_000, 4 * SECTIONS as u64, false);
+    for (seconds, expected) in [(1, 1.0), (4, 1.0), (6, 0.7), (8, 0.4), (64, 0.4)] {
+        let excerpt = track(8_000, seconds, true);
+        let similarity = full.similarity(&excerpt, weights).unwrap();
+        assert!((similarity.structure - expected).abs() < 1e-12, "{seconds}");
+        assert_eq!(similarity.score, similarity.structure);
+        assert_eq!(Some(similarity), excerpt.similarity(&full, weights));
+    }
+}
+
+#[test]
+fn a_short_query_prefers_matching_contrast_and_complexity_to_positional_order() {
+    let mut report = analyze(&tone(330.0));
+    let mut track = |seconds, reverse: bool, contrast, complexity| {
+        report.frames = seconds * 8000_u64;
+        report.metrics.level_contour = std::array::from_fn(|i| {
+            if (i < SECTIONS / 2) == reverse {
+                1.0 - contrast
+            } else {
+                1.0
+            }
+        });
+        report.metrics.contrast = contrast;
+        report.metrics.complexity = complexity;
+        report.features().unwrap()
+    };
+    let brief = track(6, false, 1.0, 0.8);
+    let full = track(180, false, 1.0, 0.8);
+    let library = BTreeMap::from([
+        ("excerpt", brief),
+        ("different", track(180, false, 0.6, 0.5)),
+        ("reversed", track(180, true, 1.0, 0.8)),
+    ]);
+    let weights = SimilarityWeights::BALANCED;
+    let hits = find_similar(&library, &"excerpt", 2, weights);
+    assert_eq!(*hits[0].id, "reversed");
+    assert_eq!(hits[0].similarity.structure, 1.0);
+    let expected = 1.0 - 0.45 * 0.4 - 0.4 * 0.3;
+    assert!((hits[1].similarity.structure - expected).abs() < 1e-12);
+    let same_duration = |id: &str| full.similarity(&library[id], weights).unwrap().score;
+    assert!(same_duration("different") > same_duration("reversed"));
+}
