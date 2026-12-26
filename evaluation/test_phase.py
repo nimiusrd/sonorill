@@ -10,6 +10,7 @@ import wave
 
 from phase import (
     adjacent_inputs, bar_clips, evaluate, guitar_inputs, loop_inputs, rotations, summarize,
+    transposed_cycles,
 )
 
 
@@ -29,6 +30,20 @@ def frames(blob):
 
 
 class PhaseTests(unittest.TestCase):
+    def test_transposition_preserves_cuts_channels_and_original_duration_group(self):
+        original = audio(11, 44_100)
+        with wave.open(io.BytesIO(original), "rb") as source:
+            cuts = list(rotations(source))
+        for delta, ref, shifted in [(-2, "C minor", "A# minor"), (2, "B major", "C# major")]:
+            series = [(("under_8s", 7, ref), clip) for clip in cuts]
+            for clip, (key, result) in zip(cuts, transposed_cycles(series, delta), strict=True):
+                self.assertEqual(key, ("under_8s", 7, shifted))
+                with (wave.open(io.BytesIO(result), "rb") as moved,
+                      wave.open(io.BytesIO(clip), "rb") as initial):
+                    self.assertEqual(moved.getframerate(), round(44_100 * 2 ** (delta / 12)))
+                    self.assertEqual((moved.getnchannels(), moved.getsampwidth()), (2, 1))
+                    self.assertEqual(moved.readframes(11), initial.readframes(11))
+
     def test_bars_use_annotated_boundaries_and_keep_every_frame_once(self):
         beats = [{"time": i / 2, "value": {"position": i % 4 + 1, "num_beats": 4,
                                          "beat_units": 4}} for i in range(48)]

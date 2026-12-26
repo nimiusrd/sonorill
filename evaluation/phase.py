@@ -10,7 +10,7 @@ import subprocess
 import wave
 
 from benchmark import HELD_OUT_PLAYERS, analyze, clip_bytes, guitarset_source
-from modes import annotated_key, breakdown, compare, labeled_files, relation, summary
+from modes import annotated_key, breakdown, compare, labeled_files, relation, summary, transpose
 
 
 def rotations(source, divisions=3):
@@ -40,6 +40,13 @@ def loop_inputs(manifest, divisions, *, include_long=False):
                 group = "under_8s" if short else "at_least_8s"
                 for clip in rotations(source, divisions):
                     yield (group, number, ref), clip
+
+
+def transposed_cycles(items, semitones):
+    """Shift playback and reference together, keeping the original cuts and duration groups."""
+    for (group, index, ref), clip in items:
+        shifted, audio = transpose(clip, ref, semitones)
+        yield (group, index, shifted), audio
 
 
 def bar_clips(source, beats, *, bars=4, offset=0):
@@ -213,6 +220,8 @@ if __name__ == "__main__":
     parser.add_argument("source", type=Path, help="key/wav TSV or GuitarSet directory")
     parser.add_argument("--seconds", type=int, choices=range(2, 7), help="GuitarSet duration (default 6)")
     parser.add_argument("--divisions", type=int, choices=range(2, 9), help="loop starts (default 3)")
+    parser.add_argument("--semitones", type=int, choices=(-2, 2),
+                        help="shift cycle playback rate and reference key (loops or bars)")
     parser.add_argument("--bars-per-loop", type=int, choices=(4, 8), help="phrase length (default 4)")
     parser.add_argument("--bar-offset", type=int, help="skip opening bars before grouping phrases")
     parser.add_argument("--loop-cli", type=Path, help="also check invariant --loop-key output with this CLI")
@@ -237,11 +246,13 @@ if __name__ == "__main__":
         size = args.divisions or 3
         items = loop_inputs(args.source, size, include_long=args.include_long)
     else:
-        if args.divisions is not None or args.loop_cli:
+        if args.divisions is not None or args.loop_cli or args.semitones is not None:
             parser.error("loop options apply only to loops and bars")
         size = 2
         items = (guitar_inputs(args.source, args.seconds or 6) if args.corpus == "guitarset"
                  else adjacent_inputs(args.source))
+    if args.semitones is not None:
+        items = transposed_cycles(items, args.semitones)
     result = evaluate(items, size, args.baseline, loop_cli=args.loop_cli,
                       baseline_loop_cli=args.baseline_loop_cli)
     print(json.dumps(result, indent=2, allow_nan=False))
