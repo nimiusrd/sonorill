@@ -102,11 +102,24 @@ def changes(plan, previous, current, cutoff):
             "artists_down": sum(n < 0 for n in net.values())}
 
 
-def summarize(plan, current, baseline=None, sizes=()):
-    counts = [len(t.pool) for t in plan]
+def summarize(plan, current, baseline=None, sizes=(), *, minimum=CUTOFF):
+    # Restrict queries only after ranking. Their indices still refer to
+    # the full recording list, even for the target-album control.
+    indices = [i for i, t in enumerate(plan) if len(t.pool) >= minimum]
+    if not indices:
+        return None
+    selected = [plan[i] for i in indices]
+
+    def positions(orders):
+        all_ranks = ranks(plan, orders)
+        return [all_ranks[i] for i in indices]
+
+    counts = [len(t.pool) for t in selected]
     random = [chance(n, 1) for n in counts]
     result = {
-        "queries": len(plan),
+        "queries": len(selected),
+        "queries_by_side": dict(Counter(t.side for t in selected)),
+        "artists": len({t.artist for t in selected}),
         "candidates": {"min": min(counts), "max": max(counts)},
         "chance": {"top1_rate": mean(p["top1"] for p in random),
                    "hit5_rate": mean(p["hit5"] for p in random),
@@ -116,19 +129,21 @@ def summarize(plan, current, baseline=None, sizes=()):
     for profile in PROFILES:
         if profile not in current:
             continue
-        new = ranks(plan, current[profile])
+        new = positions(current[profile])
         report = {"current": scores(new)}
         for side in ("a", "b"):
-            report["from_" + side] = scores([r for t, r in zip(plan, new, strict=True) if t.side == side])
+            group = [r for t, r in zip(selected, new, strict=True) if t.side == side]
+            if group:
+                report["from_" + side] = scores(group)
         if sizes:
-            report["expected"] = {size: sampled(plan, new, size) for size in sizes}
+            report["expected"] = {size: sampled(selected, new, size) for size in sizes}
         if baseline is not None and profile in baseline:
-            old = ranks(plan, baseline[profile])
+            old = positions(baseline[profile])
             report["previous"] = scores(old)
-            report["top1"] = changes(plan, old, new, 1)
-            report["hit5"] = changes(plan, old, new, CUTOFF)
+            report["top1"] = changes(selected, old, new, 1)
+            report["hit5"] = changes(selected, old, new, CUTOFF)
             if sizes:
-                report["expected_previous"] = {size: sampled(plan, old, size) for size in sizes}
+                report["expected_previous"] = {size: sampled(selected, old, size) for size in sizes}
         result["profiles"][profile] = report
     if not result["profiles"]:
         raise ValueError("no supported profiles")
@@ -136,12 +151,21 @@ def summarize(plan, current, baseline=None, sizes=()):
 
 
 def report(entries, opposite, current, earlier=None, sizes=()):
-    """Compare the same recording indices under both candidate selection rules."""
+    """Compare both galleries and a control with the destination album known."""
+    combined = trials(entries, combined=True)
+    # Restrict *all* candidates to the target release. A shared album
+    # sound alone cannot identify which of its artists we want. Require
+    # at least one more candidate than the top-five cutoff.
+    albums = defaultdict(set)
+    for i, entry in enumerate(entries):
+        albums[entry.album].add(i)
+    control = [t._replace(pool=albums[entries[t.target].album]) for t in combined]
     return {
         "artists": len(entries) // 2,
-        "albums": len({e.album for e in entries}),
+        "albums": len(albums),
         "opposite": summarize(opposite, current, earlier, sizes),
-        "combined": summarize(trials(entries, combined=True), current, earlier),
+        "combined": summarize(combined, current, earlier),
+        "target_album": summarize(control, current, earlier, minimum=CUTOFF + 1),
     }
 
 

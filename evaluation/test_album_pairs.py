@@ -7,7 +7,7 @@ from statistics import mean
 import unittest
 from unittest.mock import patch
 
-from album_pairs import changes, evaluate, expected, ranks, scores, summarize, trials
+from album_pairs import changes, evaluate, expected, ranks, report, scores, summarize, trials
 from albums import Recording
 
 
@@ -49,6 +49,35 @@ class AlbumPairTests(unittest.TestCase):
         for entries in ([], songs(4), songs()[:-1]):
             with self.assertRaises(ValueError):
                 trials(entries)
+
+    def test_known_destination_requires_competing_artists_on_that_release(self):
+        entries = songs(12)
+        for i in range(1, 13, 2):
+            entries[i] = entries[i]._replace(album="compilation")
+        # Five tracks on a second release would give a guaranteed hit.
+        for i in range(12, 22, 2):
+            entries[i] = entries[i]._replace(album="other")
+        plan = trials(entries)
+        # An outsider outranks each target, and the last target comes
+        # behind all five other tracks on the compilation.
+        order = [[23, t.target] if i < 12 else [] for i, t in enumerate(plan)]
+        order[10] = [23, 1, 3, 5, 7, 9, 11]
+        old = [[t.target] for t in plan]
+        result = report(entries, plan, {"sound": order}, {"sound": old})
+        control = result["target_album"]
+        self.assertEqual(control["queries"], 6)
+        self.assertEqual(control["queries_by_side"], {"a": 6})
+        self.assertEqual(control["artists"], 6)
+        self.assertEqual(control["candidates"], {"min": 6, "max": 6})
+        self.assertAlmostEqual(control["chance"]["hit5_rate"], 5 / 6)
+        profile = control["profiles"]["sound"]
+        self.assertEqual(profile["from_a"], profile["current"])
+        self.assertNotIn("from_b", profile)
+        self.assertEqual(profile["current"]["top1"], 5)
+        self.assertEqual(profile["current"]["hit5"], 5)
+        self.assertEqual(profile["previous"]["top1"], 6)
+        self.assertEqual(profile["hit5"]["artists_down"], 1)
+        self.assertEqual(result["combined"]["profiles"]["sound"]["current"]["top1"], 0)
 
     def test_missing_targets_count_as_misses_and_invalid_rankings_fail(self):
         plan = trials(songs())
@@ -113,6 +142,7 @@ class AlbumPairTests(unittest.TestCase):
         self.assertTrue(all(call.args == (items,) for call in analyze.call_args_list))
         self.assertNotIn("private", str(result))
         self.assertEqual(result["combined"]["candidates"], {"min": 13, "max": 13})
+        self.assertIsNone(result["target_album"])
         self.assertNotIn("previous", result["opposite"]["profiles"]["style"])
 
 
