@@ -152,13 +152,13 @@ def guitarset(root):
         return compare_methods(sources, 6, (10, 55), references=references, development=development)
 
 
-def local(source, cli=None):
+def local(source, cli=None, *, seconds=20):
     if source.is_dir():
         paths = sorted(p for p in source.rglob("*") if p.is_file() and p.suffix.lower() == ".wav")
         random.Random(42).shuffle(paths)
     else:
         paths = [path for _, path in recordings(source)]
-    return compare_methods(lambda: map(str, paths), 20, (20, 65), minimum=60, cli=cli)
+    return compare_methods(lambda: map(str, paths), seconds, (20, 65), minimum=60, cli=cli)
 
 
 if __name__ == "__main__":
@@ -166,8 +166,13 @@ if __name__ == "__main__":
     parser.add_argument("corpus", choices=["local", "guitarset"])
     parser.add_argument("source", type=Path, help="WAV directory, private TSV or GuitarSet folder")
     parser.add_argument("--cli", type=Path, help="also verify --check-key and compare full tracks (local)")
+    parser.add_argument("--seconds", type=int, choices=range(1, 22),
+                        help="seconds per estimate on local recordings of at least 60 s (default 20)")
     args = parser.parse_args()
-    if args.cli is not None and args.corpus != "local":
-        parser.error("--cli requires the local corpus")
-    result = local(args.source, args.cli) if args.corpus == "local" else guitarset(args.source)
+    if args.corpus == "local":
+        result = local(args.source, args.cli, seconds=args.seconds or 20)
+    else:
+        if args.cli is not None or args.seconds is not None:
+            parser.error("--cli and --seconds require the local corpus")
+        result = guitarset(args.source)
     print(json.dumps(result, indent=2, allow_nan=False))

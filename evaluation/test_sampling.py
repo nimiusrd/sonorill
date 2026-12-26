@@ -2,10 +2,10 @@
 
 import io
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import wave
 
-from sampling import batches, compare_methods, distributed_pair
+from sampling import batches, compare_methods, distributed_pair, local
 
 
 def source(rate, frames):
@@ -50,6 +50,16 @@ class SamplingTest(unittest.TestCase):
         with wave.open(io.BytesIO(source(8, 48).getvalue()[:-10]), "rb") as stream:
             with self.assertRaisesRegex(ValueError, "truncated slice"):
                 distributed_pair(stream, 1)
+
+    @patch("sampling.compare_methods")
+    def test_local_duration_changes_only_the_budget(self, compare):
+        folder = Mock()
+        folder.is_dir.return_value = True
+        folder.rglob.return_value = []
+        for options, expected in [({}, 20), ({"seconds": 6}, 6)]:
+            local(folder, **options)
+            self.assertEqual(compare.call_args.args[1:], (expected, (20, 65)))
+            self.assertEqual(compare.call_args.kwargs["minimum"], 60)
 
     def test_same_eligibility_and_duplicate_filter(self):
         def items():

@@ -24,6 +24,25 @@ class StabilityTest(unittest.TestCase):
                     starts.append(clip.readframes(1)[0])
             self.assertEqual(starts, [12, 13, 39, 40])
 
+            short = list(shifted_clips([path], 6))
+            self.assertEqual(len(short), 4)
+            for (_, data), start in zip(short, starts, strict=True):
+                with wave.open(io.BytesIO(data), "rb") as clip:
+                    self.assertEqual(clip.getnframes(), 48000)
+                    self.assertEqual(clip.readframes(1)[0], start)
+            for seconds in (0, 21):
+                with self.assertRaisesRegex(ValueError, "1 to 20"):
+                    list(shifted_clips([path], seconds))
+
+    def test_relative_switches_keep_only_jointly_available_pairs_in_common(self):
+        def make(keys):
+            return [{"key": k, "key_conf": 0.6 if k else 0.0} for k in keys]
+        current = make(["C major", "C minor", "A minor", "C major"])
+        previous = make(["C major", "A minor", None, "C major"])
+        self.assertEqual(summarize(current, previous)["relative_switches"], {
+            "current": 1, "baseline": 1, "common": {"available": 1, "baseline": 1, "current": 0}
+        })
+
     def test_same_number_of_predictions_can_cover_different_pairs(self):
         strong = {"key": "C major", "key_conf": 0.5}
         low = {"key": "D major", "key_conf": 0.1}
