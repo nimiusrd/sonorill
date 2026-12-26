@@ -1,6 +1,6 @@
 use std::io::{self, Read, Seek, SeekFrom};
 
-use crate::{Analyzer, Error, KeyCheck, Report, validate_format};
+use crate::{Analyzer, Error, KeyCheck, Report, Tonality, validate_format};
 
 /// Analyze the first data chunk of a little-endian RIFF/WAVE stream.
 /// The format chunk must precede the data. Supports 8/16/24/32-bit PCM
@@ -11,8 +11,27 @@ pub fn analyze_wav(mut reader: impl Read) -> Result<Report, Error> {
     let width = u64::from(fmt.channels) * fmt.width as u64;
     let frames = Some(u64::from(size) / width);
     let mut analyzer = Analyzer::with_frames(fmt.rate, fmt.channels, frames)?;
-    fmt.feed(reader, size, &mut analyzer)?;
+    fmt.decode(reader, size, |block| analyzer.process(block))?;
     analyzer.finish()
+}
+
+/// Estimate the key of one complete WAV loop, regardless of where it starts.
+///
+/// This variant buffers a single cycle, up to 8,388,608 samples across all
+/// channels (32 MiB decoded). Use [Tonality::from_loop] for PCM already in
+/// memory, or [analyze_wav] for streaming analysis of arbitrary-length audio.
+pub fn loop_wav_key(mut reader: impl Read) -> Result<Tonality, Error> {
+    let (fmt, size) = read_header(&mut reader)?;
+    let samples = size as usize / fmt.width;
+    if samples > 8 * 1024 * 1024 {
+        return Err(Error::Wav("loop exceeds 8,388,608 decoded samples"));
+    }
+    let mut pcm = Vec::with_capacity(samples);
+    fmt.decode(reader, size, |block| {
+        pcm.extend_from_slice(block);
+        Ok(())
+    })?;
+    Tonality::from_loop(fmt.rate, fmt.channels, &pcm)
 }
 
 /// Cross-check the key using two disjoint excerpts from a seekable WAV.
@@ -59,7 +78,7 @@ pub fn check_wav_key(mut reader: impl Read + Seek, seconds: u32) -> Result<KeyCh
             reader.seek(SeekFrom::Start(origin + block.start * width))?;
             // Each slice is bounded by the 32-bit RIFF data size.
             let bytes = ((block.end - block.start) * width) as u32;
-            fmt.feed(&mut reader, bytes, &mut analyzers[side])?;
+            fmt.decode(&mut reader, bytes, |block| analyzers[side].process(block))?;
         }
     }
     let [a, b] = analyzers;
@@ -175,7 +194,12 @@ impl Format {
         })
     }
 
-    fn feed(&self, mut reader: impl Read, size: u32, analyzer: &mut Analyzer) -> Result<(), Error> {
+    fn decode(
+        &self,
+        mut reader: impl Read,
+        size: u32,
+        mut consume: impl FnMut(&[f32]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let frame_bytes = self.width * usize::from(self.channels);
         let mut remaining = size as usize;
         if !remaining.is_multiple_of(frame_bytes) {
@@ -193,7 +217,7 @@ impl Format {
                     .chunks_exact(self.width)
                     .map(|s| self.sample(s)),
             );
-            analyzer.process(&pcm)?;
+            consume(&pcm)?;
             remaining -= count;
         }
         Ok(())

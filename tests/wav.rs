@@ -144,8 +144,12 @@ fn rejects_bad_layouts_and_untrusted_sizes() {
 }
 
 fn pipe(bytes: &[u8]) -> std::process::Output {
+    pipe_args(bytes, &["--waveform", "-"])
+}
+
+fn pipe_args(bytes: &[u8], args: &[&str]) -> std::process::Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_sonorill"))
-        .args(["--waveform", "-"])
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -502,5 +506,57 @@ fn cli_key_check_reports_only_the_shared_key_and_the_two_estimates() {
                 .unwrap()
                 .contains("expected --check-key")
         );
+    }
+}
+
+#[test]
+fn loop_key_matches_pcm_through_the_cli_and_through_decoder_blocks() {
+    let mut pcm: Vec<f32> = (0..22_057)
+        .flat_map(|i| {
+            let phase = std::f64::consts::TAU * f64::from(i) / 44_100.0;
+            let x = [220.0, 261.6256, 329.6276]
+                .map(|hz| (phase * hz).sin())
+                .iter()
+                .sum::<f64>() as f32;
+            [x / 4.0, -x / 4.0]
+        })
+        .collect();
+    let expected = sonorill::Tonality::from_loop(44_100, 2, &pcm).unwrap();
+    let mut previous = None;
+    for shift in [0, 313, 11_027] {
+        pcm.rotate_left(shift * 2);
+        let data: Vec<_> = pcm.iter().copied().flat_map(f32::to_le_bytes).collect();
+        let bytes = wav(&format(3, 2, 32), &data);
+        assert_eq!(sonorill::loop_wav_key(&bytes[..]).unwrap(), expected);
+        let output = pipe_args(&bytes, &["--loop-key", "-"]);
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("\"key\": \"A minor\""));
+        assert!(text.contains("\"chroma\": ["));
+        assert!(text.contains("\"key_confidence\": "));
+        if let Some(first) = previous.replace(text.clone()) {
+            assert_eq!(first, text);
+        }
+    }
+}
+
+#[test]
+fn loop_reader_validates_format_and_caps_untrusted_sample_counts_before_reading() {
+    use sonorill::loop_wav_key;
+    let mut bytes = wav(&format(1, 1, 8), &[]);
+    let samples = 8_388_609u32;
+    bytes[4..8].copy_from_slice(&(36 + samples).to_le_bytes());
+    bytes[40..44].copy_from_slice(&samples.to_le_bytes());
+    assert!(matches!(loop_wav_key(&bytes[..]), Err(Error::Wav(reason)) if reason.contains("loop")));
+    for input in [
+        wav(&format(1, 0, 16), &[0; 4]),
+        wav(&format(1, 33, 16), &[0; 66]),
+        wav(&format(1, 2, 16), &[0; 3]),
+        wav(&format(3, 1, 32), &f32::INFINITY.to_le_bytes()),
+    ] {
+        assert!(loop_wav_key(&input[..]).is_err());
+    }
+    for args in [vec!["--loop-key"], vec!["--loop-key", "-", "-"]] {
+        assert!(!pipe_args(&[], &args).status.success());
     }
 }

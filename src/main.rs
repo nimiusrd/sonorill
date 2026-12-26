@@ -1,7 +1,8 @@
 mod search;
 
 use sonorill::{
-    Analyzer, BAND_EDGES_HZ, Error, Key, PITCH_CLASSES, Report, analyze_wav, check_wav_key,
+    Analyzer, BAND_EDGES_HZ, Error, Key, PITCH_CLASSES, Report, Tonality, analyze_wav,
+    check_wav_key, loop_wav_key,
 };
 use std::env;
 use std::f64::consts::TAU;
@@ -11,11 +12,13 @@ use std::process::ExitCode;
 
 const USAGE: &str =
     "Usage: sonorill [--waveform] <FILE.wav | - | --demo | --demo-beats | --demo-key>
+       sonorill --loop-key <FILE.wav | ->
        sonorill --check-key SECONDS FILE.wav
        sonorill --similar [--limit N] [--work-map FILE] [--profile NAME | --weights LIST] QUERY.wav FILE_OR_DIR...
        sonorill --demo-similar
 Analyze a WAV file or standard input (-) and write JSON to standard output.
 
+  --loop-key   Analyze one complete cycle (up to 8,388,608 PCM samples)
   --check-key  Compare two disjoint estimates, each using SECONDS across four slices
   --similar    Rank WAV files, searching directories recursively
   --work-map FILE  Exclude the query work and keep one hit per other work (TSV with work and wav)
@@ -44,6 +47,23 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), Error> {
     let mut args = env::args_os().skip(1).peekable();
+    if args.next_if(|a| a == "--loop-key").is_some() {
+        let path = args.next().filter(|_| args.len() == 0).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected --loop-key FILE.wav or --loop-key -",
+            )
+        })?;
+        let result = if path == "-" {
+            loop_wav_key(io::stdin().lock())?
+        } else {
+            loop_wav_key(BufReader::new(File::open(path)?))?
+        };
+        let mut out = io::stdout().lock();
+        writeln!(out, "{{")?;
+        write_tonality(&mut out, &result)?;
+        return Ok(writeln!(out, "\n}}")?);
+    }
     if args.next_if(|a| a == "--check-key").is_some() {
         return check_key(args);
     }
@@ -197,6 +217,16 @@ fn key_json(key: Option<Key>) -> String {
 }
 
 // All strings are built from fixed labels. No file names or user text enter the JSON.
+fn write_tonality(out: &mut impl Write, t: &Tonality) -> io::Result<()> {
+    write!(out, "  \"chroma_labels\": ")?;
+    array(out, PITCH_CLASSES.iter().map(|name| format!("\"{name}\"")))?;
+    write!(out, ",\n  \"chroma\": ")?;
+    array(out, t.chroma.iter())?;
+    writeln!(out, ",")?;
+    writeln!(out, "  \"key\": {},", key_json(t.key))?;
+    write!(out, "  \"key_confidence\": {}", t.confidence)
+}
+
 fn write_report(out: &mut impl Write, r: &Report, waveform: bool) -> io::Result<()> {
     writeln!(out, "{{")?;
     writeln!(out, "  \"sample_rate\": {},", r.sample_rate)?;
@@ -212,13 +242,8 @@ fn write_report(out: &mut impl Write, r: &Report, waveform: bool) -> io::Result<
     write!(out, "  \"beat_frames\": ")?;
     array(out, r.rhythm.beat_frames.iter())?;
     writeln!(out, ",")?;
-    write!(out, "  \"chroma_labels\": ")?;
-    array(out, PITCH_CLASSES.iter().map(|name| format!("\"{name}\"")))?;
-    write!(out, ",\n  \"chroma\": ")?;
-    array(out, r.tonality.chroma.iter())?;
+    write_tonality(out, &r.tonality)?;
     writeln!(out, ",")?;
-    writeln!(out, "  \"key\": {},", key_json(r.tonality.key))?;
-    writeln!(out, "  \"key_confidence\": {},", r.tonality.confidence)?;
     let m = &r.metrics;
     writeln!(out, "  \"metrics\": {{")?;
     writeln!(out, "    \"energy\": {},", m.energy)?;

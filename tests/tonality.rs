@@ -425,6 +425,55 @@ fn short_excerpts_distinguish_simultaneous_notes_from_the_same_notes_apart() {
 }
 
 #[test]
+fn loop_tonality_is_identical_at_arbitrary_stereo_seams_with_tied_peaks() {
+    let rate = 44_100;
+    let mut pcm: Vec<_> = tones(rate, &[57, 60, 64].map(pitch), 24_731)
+        .into_iter()
+        .flat_map(|x| [x, -x])
+        .collect();
+    for frame in [0, 1, 5678, 5679, 24730] {
+        pcm[2 * frame..2 * frame + 2].copy_from_slice(&[1.0, -1.0]);
+    }
+    let expected = Tonality::from_loop(rate, 2, &pcm).unwrap();
+    assert_eq!(expected.key.unwrap().to_string(), "A minor");
+    for shift in [1, 2, 512, 5_678, 12_363, 24_730] {
+        pcm.rotate_left(shift * 2);
+        assert_eq!(Tonality::from_loop(rate, 2, &pcm).unwrap(), expected);
+    }
+}
+
+#[test]
+fn loop_boundaries_preserve_pcm_validation_and_abstention() {
+    use sonorill::Error;
+    for (rate, channels) in [(0, 1), (8000, 0), (8000, 33)] {
+        assert!(matches!(
+            Tonality::from_loop(rate, channels, &[]),
+            Err(Error::InvalidFormat)
+        ));
+    }
+    assert!(matches!(
+        Tonality::from_loop(8000, 2, &[]),
+        Err(Error::EmptyInput)
+    ));
+    assert!(matches!(
+        Tonality::from_loop(8000, 2, &[0.0]),
+        Err(Error::PartialFrame)
+    ));
+    for nan in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(matches!(
+            Tonality::from_loop(8000, 1, &[0.0, nan]),
+            Err(Error::NonFiniteSample)
+        ));
+    }
+    assert_eq!(
+        Tonality::from_loop(8000, 1, &[0.0; 8000]).unwrap(),
+        Tonality::default()
+    );
+    let short = tones(8000, &[48, 52, 55].map(pitch), 1599);
+    assert!(Tonality::from_loop(8000, 1, &short).unwrap().key.is_none());
+}
+
+#[test]
 fn the_quiet_third_of_a_short_chord_survives_different_excerpt_starts() {
     // At the peak floor, the measured third can disappear if it is
     // divided unevenly between adjacent FFT windows.

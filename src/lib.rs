@@ -15,6 +15,7 @@
 //! ```
 
 mod error;
+mod loops;
 mod metrics;
 mod rhythm;
 mod similarity;
@@ -33,7 +34,7 @@ pub use similarity::{
 pub use spectrum::{BAND_EDGES_HZ, FFT_SIZE, Spectrum};
 pub use texture::Texture;
 pub use tonality::{Key, KeyCheck, Mode, PITCH_CLASSES, Tonality};
-pub use wav::{analyze_wav, check_wav_key};
+pub use wav::{analyze_wav, check_wav_key, loop_wav_key};
 pub use waveform::{Envelope, Waveform};
 
 use metrics::Levels;
