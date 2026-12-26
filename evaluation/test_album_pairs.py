@@ -91,6 +91,30 @@ class AlbumPairTests(unittest.TestCase):
         self.assertEqual(result, dict(top1=0, hit5=1, mrr=0.5 / len(plan), missing=13))
         self.assertEqual(expected(7, None, 5), (0, 0, 0))
 
+    @patch("album_pairs.local_entries")
+    @patch("album_pairs.analyze")
+    def test_query_subset_preserves_distractors_and_checks_only_selected_sizes(self, analyze, local):
+        entries = songs()
+        entries[3] = entries[3]._replace(album=entries[0].album)
+        local.return_value = [(entry, Path("audio.wav")) for entry in entries]
+        for choice in (set(), {0, 10}):
+            with self.assertRaisesRegex(ValueError, "artist labels"):
+                evaluate(Path("input"), artists=choice)
+        with self.assertRaisesRegex(ValueError, "sample size"):
+            evaluate(Path("input"), artists={0}, sizes=[7])
+        analyze.assert_not_called()
+        orders = [[] for _ in entries]
+        orders[12], orders[13] = [1, 13], [2, 12]
+        analyze.return_value = (entries, [], {"sound": orders})
+        result = evaluate(Path("input"), artists={6}, sizes=[7])
+        self.assertEqual(result["artists"], 7)
+        for name, count in (("opposite", 7), ("combined", 13)):
+            part = result[name]
+            self.assertEqual((part["artists"], part["queries"]), (1, 2))
+            self.assertEqual(part["candidates"], {"min": count, "max": count})
+            self.assertEqual(part["profiles"]["sound"]["current"]["mrr"], 0.5)
+        self.assertIsNone(result["target_album"])
+
     def test_exact_expectation_matches_all_subsets_including_the_full_pool(self):
         for n, size in [(7, 5), (8, 6), (9, 9)]:
             for rank in range(1, n + 1):

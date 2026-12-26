@@ -102,10 +102,19 @@ def changes(plan, previous, current, cutoff):
             "artists_down": sum(n < 0 for n in net.values())}
 
 
-def summarize(plan, current, baseline=None, sizes=(), *, minimum=CUTOFF):
+def query_indices(plan, artists=None):
+    """Hold out queries while keeping all other artists in the gallery."""
+    if artists is None:
+        return range(len(plan))
+    if not artists or not artists.issubset({t.artist for t in plan}):
+        raise ValueError("expected a non-empty subset of the manifest's artist labels")
+    return [i for i, t in enumerate(plan) if t.artist in artists]
+
+
+def summarize(plan, current, baseline=None, sizes=(), *, minimum=CUTOFF, artists=None):
     # Restrict queries only after ranking. Their indices still refer to
     # the full recording list, even for the target-album control.
-    indices = [i for i, t in enumerate(plan) if len(t.pool) >= minimum]
+    indices = [i for i in query_indices(plan, artists) if len(plan[i].pool) >= minimum]
     if not indices:
         return None
     selected = [plan[i] for i in indices]
@@ -150,7 +159,7 @@ def summarize(plan, current, baseline=None, sizes=(), *, minimum=CUTOFF):
     return result
 
 
-def report(entries, opposite, current, earlier=None, sizes=()):
+def report(entries, opposite, current, earlier=None, sizes=(), *, artists=None):
     """Compare both galleries and a control with the destination album known."""
     combined = trials(entries, combined=True)
     # Restrict *all* candidates to the target release. A shared album
@@ -163,21 +172,22 @@ def report(entries, opposite, current, earlier=None, sizes=()):
     return {
         "artists": len(entries) // 2,
         "albums": len(albums),
-        "opposite": summarize(opposite, current, earlier, sizes),
-        "combined": summarize(combined, current, earlier),
-        "target_album": summarize(control, current, earlier, minimum=CUTOFF + 1),
+        "opposite": summarize(opposite, current, earlier, sizes, artists=artists),
+        "combined": summarize(combined, current, earlier, artists=artists),
+        "target_album": summarize(control, current, earlier, minimum=CUTOFF + 1, artists=artists),
     }
 
 
-def evaluate(source, executable=None, baseline=None, sizes=()):
+def evaluate(source, executable=None, baseline=None, sizes=(), *, artists=None):
     items = local_entries(source, entry_type=Recording)
     entries = [e for e, _ in items]
     opposite = trials(entries)
+    indices = query_indices(opposite, artists)
     for size in sizes:
-        validate_size(min(len(t.pool) for t in opposite), size)
+        validate_size(min(len(opposite[i].pool) for i in indices), size)
     _, _, current = analyze(items, executable=executable)
     earlier = analyze(items, executable=baseline)[2] if baseline else None
-    return report(entries, opposite, current, earlier, sizes)
+    return report(entries, opposite, current, earlier, sizes, artists=artists)
 
 
 if __name__ == "__main__":
@@ -187,6 +197,11 @@ if __name__ == "__main__":
     parser.add_argument("--baseline", type=Path, help="earlier examples/evaluate")
     parser.add_argument("--candidates", type=int, nargs="+", default=[],
                         help="also compute expected rates for smaller opposite-side galleries")
+    parser.add_argument("--query-artists", type=Path,
+                        help="UTF-8 file with one artist label per line, keeping the full candidate pool")
     args = parser.parse_args()
-    print(json.dumps(evaluate(args.source, args.executable, args.baseline, args.candidates),
-                     indent=2, allow_nan=False))
+    artists = None
+    if args.query_artists:
+        artists = {line.strip() for line in args.query_artists.read_text(encoding="utf-8-sig").splitlines()}
+    result = evaluate(args.source, args.executable, args.baseline, args.candidates, artists=artists)
+    print(json.dumps(result, indent=2, allow_nan=False))
