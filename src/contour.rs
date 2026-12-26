@@ -69,35 +69,40 @@ impl PitchContour {
     /// Positive part of the cosine similarity in 0..=1, aligned by relative
     /// time and absolute pitch class. Opposing changes score zero.
     pub fn similarity(&self, other: &Self) -> f64 {
-        self.aligned(other, 0)
+        (f64::from(self.dot(&other.values)) / self.norm_product(other)).clamp(0.0, 1.0)
     }
 
-    pub(crate) fn transpositions<'a>(
-        &'a self,
-        other: &'a Self,
-    ) -> impl Iterator<Item = (usize, f64)> + 'a {
-        let end = if self.moving && other.moving {
-            CLASSES
-        } else {
-            1
-        };
-        (1..end).filter_map(move |shift| {
-            let agreement = self.aligned(other, shift);
-            (agreement > 0.5).then_some((shift, agreement))
+    pub(crate) fn transpositions(&self, other: &Self) -> impl Iterator<Item = (usize, f64)> {
+        let mut dots = [0; CLASSES - 1];
+        if self.moving && other.moving {
+            // Each cyclic shift is a contiguous view of two copies.
+            let repeated = [other.values; 2];
+            for (i, dot) in dots.iter_mut().enumerate() {
+                *dot = self.dot(&repeated.as_flattened()[1 + i..]);
+            }
+        }
+        // Share the normalization and skip division for weak matches.
+        let norm = self.norm_product(other);
+        dots.into_iter().enumerate().filter_map(move |(i, dot)| {
+            let dot = f64::from(dot);
+            (dot > 0.5 * norm).then(|| (i + 1, (dot / norm).min(1.0)))
         })
     }
 
-    fn aligned(&self, other: &Self, shift: usize) -> f64 {
+    fn norm_product(&self, other: &Self) -> f64 {
+        (f64::from(self.energy) * f64::from(other.energy)).sqrt()
+    }
+
+    #[inline]
+    fn dot(&self, rows: &[[i8; SECTIONS]]) -> i32 {
         // 16 * 12 * 127² fits in i32. The product of the norms needs f64.
         let mut dot = 0;
-        for (i, a) in self.values.iter().enumerate() {
-            let b = &other.values[(i + shift) % CLASSES];
+        for (a, b) in self.values.iter().zip(&rows[..CLASSES]) {
             for (&x, &y) in a.iter().zip(b) {
                 dot += i32::from(x) * i32::from(y);
             }
         }
-        let norm = (f64::from(self.energy) * f64::from(other.energy)).sqrt();
-        (f64::from(dot) / norm).clamp(0.0, 1.0)
+        dot
     }
 }
 
@@ -221,6 +226,41 @@ mod tests {
     }
 
     #[test]
+    fn shifted_dot_products_match_rotations_and_exclude_the_halfway_boundary() {
+        let contour = |active: &[usize]| {
+            let mut values = [[0; SECTIONS]; CLASSES];
+            for &i in active {
+                values[i][0] = 127;
+                values[i][1] = -127;
+            }
+            PitchContour {
+                values,
+                energy: active.len() as i32 * 2 * 127 * 127,
+                moving: true,
+            }
+        };
+        // Exactly one of two notes aligns. A cosine of 0.5 is insufficient.
+        let a = contour(&[0, 1]);
+        let b = contour(&[1, 3]);
+        assert_eq!(a.similarity(&b), 0.5);
+        assert_eq!(a.transpositions(&b).count(), 0);
+
+        let a = contour(&[0, 1, 2, 5, 6, 10]);
+        for mut b in [a, contour(&[0, 1, 4, 5, 6]), contour(&[2, 5, 6, 9, 11])] {
+            let actual: Vec<_> = a.transpositions(&b).collect();
+            let mut expected = Vec::new();
+            for shift in 1..CLASSES {
+                b.values.rotate_left(1);
+                let score = a.similarity(&b);
+                if score > 0.5 {
+                    expected.push((shift, score));
+                }
+            }
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
     fn a_pitch_shift_must_explain_the_entire_progression_in_either_direction() {
         let make = |offset: usize, moving: bool| {
             let rows = std::array::from_fn(|i| {
@@ -243,7 +283,9 @@ mod tests {
         }
         let fixed = make(0, false);
         let shifted = make(2, false);
-        assert_eq!(fixed.aligned(&shifted, 2), 1.0);
+        let mut aligned = shifted;
+        aligned.values.rotate_left(2);
+        assert_eq!(fixed.similarity(&aligned), 1.0);
         assert_eq!(fixed.transpositions(&shifted).count(), 0);
         assert_eq!(fixed.transpositions(&a).count(), 0);
     }
