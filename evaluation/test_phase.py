@@ -57,6 +57,8 @@ class PhaseTests(unittest.TestCase):
                 list(adjacent_inputs(table))
             path.write_bytes(audio(32))
             self.assertEqual(list(loop_inputs(table, 3)), [])
+            full = list(loop_inputs(table, 3, include_long=True))
+            self.assertEqual([k for k, _ in full], [("at_least_8s", 2, "C major")] * 3)
             excerpts = list(adjacent_inputs(table))
             self.assertEqual(len(excerpts), 10)
             for s in range(3, 8):
@@ -96,6 +98,9 @@ class PhaseTests(unittest.TestCase):
         score = summarize(rows, True)
         self.assertEqual(score["pairs"], 6)
         self.assertEqual(score["anchor"]["current"]["unknown"], 1)
+        self.assertEqual(score["anchor_by_mode"]["major"]["n"], 1)
+        self.assertEqual(score["anchor_by_mode"]["minor"]["n"], 2)
+        self.assertEqual(score["anchor_by_mode"]["minor"]["previous"]["relative"], 1)
         self.assertEqual(score["moved"]["previous"]["unknown"], 3)
         self.assertEqual(score["current"], {
             "available": 3, "agree": 2, "both_correct": 1, "relative_switches": 0,
@@ -141,3 +146,31 @@ class PhaseTests(unittest.TestCase):
         run.assert_called_once_with(tuple(items), executable=Path("old"))
         self.assertEqual(result["current"]["both_correct"], 1)
         self.assertEqual(result["previous"]["relative_switches"], 1)
+
+    def test_compare_loop_versions_checks_both_seams_and_counts_each_anchor_once(self):
+        label = ("clip", 1, "D minor")
+        items = [(label, b"a"), (label, b"b")]
+        new, old = Path("current"), Path("baseline")
+        current = b'{"key":"D minor","key_confidence":0.4}'
+        previous = b'{"key":"F major","key_confidence":0.5}'
+        with patch("phase.subprocess.check_output", side_effect=[current] * 2 + [previous] * 2) as run:
+            result = evaluate(items, 2, loop_cli=new, baseline_loop_cli=old)["clip"]
+            self.assertEqual([c.args[0][0] for c in run.call_args_list],
+                             [str(p.resolve()) for p in (new, new, old, old)])
+            self.assertEqual([c.kwargs["input"] for c in run.call_args_list], [b"a", b"b"] * 2)
+        self.assertEqual(result["anchor"]["n"], 1)
+        self.assertEqual(result["anchor"]["gained_exact"], 1)
+        self.assertEqual(result["anchor"]["common"]["relative_to_exact"], 1)
+        self.assertEqual(result["previous"]["agree"], 1)
+        self.assertEqual(result["previous"]["both_correct"], 0)
+        self.assertEqual(result["current"]["both_correct"], 1)
+        broken = previous.replace(b"0.5", b"0.4")
+        with patch("phase.subprocess.check_output", side_effect=[current] * 2 + [previous, broken]):
+            with self.assertRaisesRegex(ValueError, "rotating"):
+                evaluate(items, 2, loop_cli=new, baseline_loop_cli=old)
+
+    def test_loop_baseline_requires_an_unambiguous_comparison(self):
+        with self.assertRaisesRegex(ValueError, "two loop CLIs"):
+            evaluate([], 2, baseline_loop_cli=Path("old"))
+        with self.assertRaisesRegex(ValueError, "two loop CLIs"):
+            evaluate([], 2, Path("ordinary"), loop_cli=Path("new"), baseline_loop_cli=Path("old"))

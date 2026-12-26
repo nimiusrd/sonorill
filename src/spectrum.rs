@@ -1,5 +1,7 @@
 use crate::texture::{SpectralChange, Texture};
-use crate::tonality::{ChromaAccumulator, PHASES, SHORT_SECONDS, Tonality, needs_short_pass};
+use crate::tonality::{
+    ChromaAccumulator, KeyProfile, PHASES, SHORT_SECONDS, Tonality, needs_short_pass,
+};
 use std::f64::consts::{PI, TAU};
 
 /// Number of frames per transform. Bin spacing is sample_rate / FFT_SIZE Hz.
@@ -332,7 +334,21 @@ impl SpectralAnalyzer {
         }
     }
 
-    pub(crate) fn finish(mut self, frames: u64, texture: &mut Texture) -> (Spectrum, Tonality) {
+    pub(crate) fn finish(self, frames: u64, texture: &mut Texture) -> (Spectrum, Tonality) {
+        self.finish_with(frames, texture, KeyProfile::Recording)
+    }
+
+    pub(crate) fn finish_loop(self, frames: u64) -> Tonality {
+        self.finish_with(frames, &mut Texture::default(), KeyProfile::Loop)
+            .1
+    }
+
+    fn finish_with(
+        mut self,
+        frames: u64,
+        texture: &mut Texture,
+        profile: KeyProfile,
+    ) -> (Spectrum, Tonality) {
         while self.filled > 0 {
             self.input[self.filled * self.channels..].fill(0.0);
             self.analyze_window();
@@ -370,7 +386,7 @@ impl SpectralAnalyzer {
             });
         let tonality = self
             .chroma
-            .finish(frames, self.rate, total / stride as f64, dense);
+            .finish(frames, self.rate, total / stride as f64, dense, profile);
         if total == 0.0 {
             return (result, tonality);
         }
@@ -457,7 +473,7 @@ mod tests {
                     ordinary.add_window(&power, resolution, false);
                 }
             }
-            let expected = ordinary.finish(n as u64, rate, 0.0, Some(dense));
+            let expected = ordinary.finish(n as u64, rate, 0.0, Some(dense), KeyProfile::Recording);
             let (_, actual) = stream.finish(n as u64, &mut Texture::default());
             assert_eq!(actual, expected, "{n} frames");
         }

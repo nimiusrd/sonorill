@@ -10,7 +10,7 @@ import subprocess
 import wave
 
 from benchmark import HELD_OUT_PLAYERS, analyze, clip_bytes, guitarset_source
-from modes import annotated_key, breakdown, compare, labeled_files, relation
+from modes import annotated_key, breakdown, compare, labeled_files, relation, summary
 
 
 def rotations(source, divisions=3):
@@ -32,12 +32,14 @@ def rotations(source, divisions=3):
         yield output.getvalue()
 
 
-def loop_inputs(manifest, divisions):
+def loop_inputs(manifest, divisions, *, include_long=False):
     for (number, ref), path in labeled_files(manifest):
         with wave.open(str(path), "rb") as source:
-            if source.getnframes() < 8 * source.getframerate():
+            short = source.getnframes() < 8 * source.getframerate()
+            if short or include_long:
+                group = "under_8s" if short else "at_least_8s"
                 for clip in rotations(source, divisions):
-                    yield ("under_8s", number, ref), clip
+                    yield (group, number, ref), clip
 
 
 def adjacent_inputs(manifest):
@@ -105,6 +107,7 @@ def summarize(rows, baseline):
     values = list(pair_outcomes(rows, 0))
     result = {
         "anchor": breakdown(anchors, baseline),
+        "anchor_by_mode": summary(anchors, baseline),
         "moved": breakdown(moved, baseline),
         "pairs": len(values), "current": pair_counts(values),
     }
@@ -119,27 +122,40 @@ def summarize(rows, baseline):
     return result
 
 
-def loop_comparison(items, size, cli, baseline):
-    """Check the entire JSON output, including the distribution and confidence."""
+def cycle_report(batch, cli):
+    """A complete loop must preserve the entire JSON at every seam."""
+    command = [str(cli.resolve()), "--loop-key", "-"]
+    anchor = None
+    for _, clip in batch:
+        report = json.loads(subprocess.check_output(command, input=clip))
+        if anchor is None:
+            anchor = report
+        elif report != anchor:
+            raise ValueError("rotating a complete cycle changed the loop analysis")
+    return anchor
+
+
+def loop_comparison(items, size, cli, baseline, baseline_loop_cli):
     for batch in batched(items, size):
+        current = cycle_report(batch, cli)
         previous = [None] * len(batch)
-        if baseline:
+        if baseline_loop_cli:
+            old = cycle_report(batch, baseline_loop_cli)
+            previous = [old["key"]] * len(batch)
+        elif baseline:
             _, reports, _ = analyze(batch, executable=baseline)
             previous = [report["key"] for report in reports]
-        anchor = None
-        for (label, clip), old_key in zip(batch, previous, strict=True):
-            report = json.loads(subprocess.check_output([str(cli.resolve()), "--loop-key", "-"], input=clip))
-            if anchor is None:
-                anchor = report
-            elif report != anchor:
-                raise ValueError("rotating a complete cycle changed the loop analysis")
-            yield label, (report["key"], old_key)
+        for (label, _), old_key in zip(batch, previous, strict=True):
+            yield label, (current["key"], old_key)
 
 
-def evaluate(items, size, baseline=None, *, loop_cli=None):
+def evaluate(items, size, baseline=None, *, loop_cli=None, baseline_loop_cli=None):
+    if baseline_loop_cli and (not loop_cli or baseline):
+        raise ValueError("compare two loop CLIs without an ordinary baseline")
     groups = defaultdict(list)
-    estimates = (loop_comparison(items, size, loop_cli, baseline)
+    estimates = (loop_comparison(items, size, loop_cli, baseline, baseline_loop_cli)
                  if loop_cli else compare(items, baseline))
+    paired = bool(baseline or baseline_loop_cli)
     for batch in batched(estimates, size):
         label = batch[0][0]
         if len(batch) != size or any(other != label for other, _ in batch):
@@ -148,9 +164,9 @@ def evaluate(items, size, baseline=None, *, loop_cli=None):
         groups[group].append((ref, [keys for _, keys in batch]))
     if not groups:
         raise ValueError("no eligible inputs")
-    result = {k: summarize(rows, baseline) for k, rows in groups.items()}
+    result = {k: summarize(rows, paired) for k, rows in groups.items()}
     if len(groups) > 1:
-        result["all"] = summarize([row for rows in groups.values() for row in rows], baseline)
+        result["all"] = summarize([row for rows in groups.values() for row in rows], paired)
     return result
 
 
@@ -162,17 +178,22 @@ if __name__ == "__main__":
     parser.add_argument("--divisions", type=int, choices=range(2, 9), help="loop starts (default 3)")
     parser.add_argument("--loop-cli", type=Path, help="also check invariant --loop-key output with this CLI")
     parser.add_argument("--baseline", type=Path, help="earlier examples/evaluate binary")
+    parser.add_argument("--baseline-loop-cli", type=Path, help="compare --loop-cli with this earlier loop CLI")
+    parser.add_argument("--include-long", action="store_true", help="also evaluate loops of 8 seconds or more")
     args = parser.parse_args()
+    if args.baseline_loop_cli and (not args.loop_cli or args.baseline):
+        parser.error("--baseline-loop-cli requires --loop-cli and excludes --baseline")
     if args.seconds is not None and args.corpus != "guitarset":
         parser.error("--seconds applies only to guitarset")
     if args.corpus == "loops":
         size = args.divisions or 3
-        items = loop_inputs(args.source, size)
+        items = loop_inputs(args.source, size, include_long=args.include_long)
     else:
-        if args.divisions is not None or args.loop_cli:
-            parser.error("--divisions and --loop-cli apply only to loops")
+        if args.divisions is not None or args.loop_cli or args.include_long:
+            parser.error("loop options apply only to loops")
         size = 2
         items = (guitar_inputs(args.source, args.seconds or 6) if args.corpus == "guitarset"
                  else adjacent_inputs(args.source))
-    result = evaluate(items, size, args.baseline, loop_cli=args.loop_cli)
+    result = evaluate(items, size, args.baseline, loop_cli=args.loop_cli,
+                      baseline_loop_cli=args.baseline_loop_cli)
     print(json.dumps(result, indent=2, allow_nan=False))

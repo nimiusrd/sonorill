@@ -1,4 +1,4 @@
-use crate::{Error, SpectralAnalyzer, Texture, Tonality, validate_format};
+use crate::{Error, SpectralAnalyzer, Tonality, validate_format};
 use std::cmp::Ordering;
 
 // Choose the lexicographically greatest circular sequence of complete
@@ -53,6 +53,8 @@ impl Tonality {
     /// any whole number of frames gives the same chroma, key and confidence.
     /// This picks a consistent starting point from the audio. It cannot
     /// tell whether two differently trimmed excerpts are the same loop.
+    /// Loop-specific pitch profiles emphasize recurring notes without
+    /// interpreting the chosen frame as a musical ending.
     ///
     /// Use [crate::Analyzer] when the input has a meaningful start and ending.
     /// The same sample rate, channel and PCM validation rules apply.
@@ -86,8 +88,7 @@ impl Tonality {
                 spectrum.push(frame);
             }
         }
-        let (_, tonality) = spectrum.finish(frames, &mut Texture::default());
-        Ok(tonality)
+        Ok(spectrum.finish_loop(frames))
     }
 }
 

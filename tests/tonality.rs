@@ -425,6 +425,99 @@ fn short_excerpts_distinguish_simultaneous_notes_from_the_same_notes_apart() {
 }
 
 #[test]
+fn loops_distinguish_relative_keys_with_the_same_four_pitch_classes() {
+    // Moving the sixth of a major chord below its root makes a minor
+    // seventh chord. Keep the same four pitch classes in every pair.
+    for (i, &tonic) in PITCH_CLASSES.iter().enumerate() {
+        let c = 48 + i as u8;
+        for (notes, tonic, mode) in [
+            ([c, c + 4, c + 7, c + 9], tonic, Mode::Major),
+            (
+                [c - 3, c, c + 4, c + 7],
+                PITCH_CLASSES[(i + 9) % 12],
+                Mode::Minor,
+            ),
+        ] {
+            let mut pcm = loop_tones(&notes, 11_025);
+            let t = Tonality::from_loop(11_025, 1, &pcm).unwrap();
+            assert_eq!(t.key, Some(Key { tonic, mode }), "{t:?}");
+            assert!((0.0..=1.0).contains(&t.confidence));
+            pcm.rotate_left(3_157);
+            assert_eq!(Tonality::from_loop(11_025, 1, &pcm).unwrap(), t);
+        }
+    }
+}
+
+fn loop_tones(notes: &[u8], frames: usize) -> Vec<f32> {
+    let hz: Vec<_> = notes.iter().copied().map(pitch).collect();
+    let mut pcm = tones(11_025, &hz, frames);
+    for (i, x) in pcm.iter_mut().enumerate() {
+        let ramp = i.min(frames - 1 - i) as f32 / 110.25;
+        *x *= ramp.min(1.0);
+    }
+    pcm
+}
+
+#[test]
+fn pentatonic_loops_follow_the_repeated_tonic_in_both_modes() {
+    for (i, &tonic) in PITCH_CLASSES.iter().enumerate() {
+        for (offsets, mode) in [
+            ([0, 2, 4, 7, 9, 0], Mode::Major),
+            ([0, 3, 5, 7, 10, 0], Mode::Minor),
+        ] {
+            let mut pcm: Vec<_> = offsets
+                .into_iter()
+                .flat_map(|n| loop_tones(&[48 + i as u8 + n], 3_675))
+                .collect();
+            let t = Tonality::from_loop(11_025, 1, &pcm).unwrap();
+            assert_eq!(t.key, Some(Key { tonic, mode }), "{t:?}");
+            pcm.rotate_left(6_251);
+            assert_eq!(Tonality::from_loop(11_025, 1, &pcm).unwrap(), t);
+        }
+    }
+}
+
+#[test]
+fn full_scale_loops_consider_the_supporting_chords_when_tonics_tie() {
+    // In the major example the two relative tonics occupy one bass
+    // note each. IV and V help distinguish them. Check minor as well.
+    for (i, &tonic) in PITCH_CLASSES.iter().enumerate() {
+        for (chords, mode) in [
+            (
+                [[0, 4, 7], [-5, -1, 2], [-3, 0, 4], [-7, -3, 0]],
+                Mode::Major,
+            ),
+            (
+                [[0, 3, 7], [-5, -2, 2], [-4, 0, 3], [-7, -4, 0]],
+                Mode::Minor,
+            ),
+        ] {
+            let mut pcm: Vec<_> = chords
+                .into_iter()
+                .flat_map(|chord| loop_tones(&chord.map(|n| (48 + i as i32 + n) as u8), 5_512))
+                .collect();
+            let t = Tonality::from_loop(11_025, 1, &pcm).unwrap();
+            assert_eq!(t.key, Some(Key { tonic, mode }), "{t:?}");
+            pcm.rotate_left(11_024);
+            assert_eq!(Tonality::from_loop(11_025, 1, &pcm).unwrap(), t);
+        }
+    }
+}
+
+#[test]
+fn loop_profiles_keep_public_chroma_and_reject_ambiguous_voicings() {
+    for notes in [&[48, 55][..], &[48, 50, 55], &[48, 51, 54, 57]] {
+        let mut pcm = loop_tones(notes, 11_025);
+        // A unique peak at frame zero keeps both analysis grids aligned.
+        pcm[0] = 1.0;
+        let t = Tonality::from_loop(11_025, 1, &pcm).unwrap();
+        assert_eq!(t.chroma, analyze(11_025, &pcm).chroma);
+        assert_eq!(t.key, None);
+        assert_eq!(t.confidence, 0.0);
+    }
+}
+
+#[test]
 fn loop_tonality_is_identical_at_arbitrary_stereo_seams_with_tied_peaks() {
     let rate = 44_100;
     let mut pcm: Vec<_> = tones(rate, &[57, 60, 64].map(pitch), 24_731)

@@ -80,7 +80,7 @@ impl Tonality {
         Some(Self::summarize(chroma, None))
     }
 
-    fn summarize(chroma: [f64; 12], audio: Option<(&ChromaAccumulator, f64)>) -> Self {
+    fn summarize(chroma: [f64; 12], audio: Option<Evidence<'_>>) -> Self {
         let estimate = estimate_key(&chroma, audio);
         Self {
             chroma,
@@ -141,6 +141,19 @@ impl KeyCheck {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyProfile {
+    Recording,
+    Loop,
+}
+
+#[derive(Clone, Copy)]
+struct Evidence<'a> {
+    signal: &'a ChromaAccumulator,
+    seconds: f64,
+    profile: KeyProfile,
+}
+
 const MIN_PEAK_SHARE: f64 = 0.01;
 pub(crate) const SHORT_SECONDS: u64 = 8;
 pub(crate) const PHASES: usize = 4;
@@ -162,6 +175,7 @@ pub(crate) struct ChromaAccumulator {
     weights: [f64; 12],
     roots: [f64; 12],
     ending: [f64; 12],
+    bass: [f64; 12],
     partial: PartialChords,
     peak_power: f64,
     peaks: Vec<(f64, f64)>,
@@ -184,6 +198,7 @@ impl ChromaAccumulator {
         // At most 200 peaks (100 in the ordinary pass), by increasing frequency.
         self.peaks.clear();
         let mut folded = [0.0; 12];
+        let mut bass = None;
         for (i, triple) in power.windows(3).enumerate() {
             let [left, center, right] = [triple[0], triple[1], triple[2]];
             if center < floor || center <= left || center < right {
@@ -221,10 +236,19 @@ impl ChromaAccumulator {
             } else {
                 1.0
             };
-            folded[note as usize % 12] += energy / total * tuning * weight * support;
+            let evidence = energy / total * tuning * weight * support;
+            let class = note as usize % 12;
+            folded[class] += evidence;
+            // Peaks arrive low to high. Ignore weak leakage below a chord.
+            if bass.is_none() && evidence >= 0.025 {
+                bass = Some(class);
+            }
         }
         // Compress the overall level more than the balance within a chord.
         let level = total.sqrt().sqrt().sqrt();
+        if let Some(class) = bass {
+            self.bass[class] += level * level;
+        }
         // Keep a two-second half-life even with extra windows between hops.
         let phases = if dense { PHASES } else { 1 };
         let decay = (-0.25 / (bin_hz * phases as f64)).exp2();
@@ -250,6 +274,7 @@ impl ChromaAccumulator {
         rate: u32,
         reference_power: f64,
         dense: Option<Self>,
+        profile: KeyProfile,
     ) -> Tonality {
         let total: f64 = self.weights.iter().sum();
         // Don't normalize a tiny amount of stop-band leakage to full scale.
@@ -266,18 +291,23 @@ impl ChromaAccumulator {
         }
         let seconds = frames as f64 / f64::from(rate);
         let weight = short_weight(seconds);
+        let mut distribution = chroma;
         if let Some(extra) = dense.filter(|_| weight > 0.0) {
             self.blend(&extra, weight);
             let sum = self.weights.iter().sum::<f64>();
             if sum > 0.0 {
-                let evidence = self.weights.map(|x| x / sum);
-                return Tonality {
-                    chroma,
-                    ..Tonality::summarize(evidence, Some((&self, seconds)))
-                };
+                distribution = self.weights.map(|x| x / sum);
             }
         }
-        Tonality::summarize(chroma, Some((&self, seconds)))
+        let evidence = Evidence {
+            signal: &self,
+            seconds,
+            profile,
+        };
+        Tonality {
+            chroma,
+            ..Tonality::summarize(distribution, Some(evidence))
+        }
     }
 
     // The dense pass visits each phase once. Scale by the number of
@@ -288,6 +318,7 @@ impl ChromaAccumulator {
             self.weights[i] = mix(self.weights[i], dense.weights[i]);
             self.roots[i] = mix(self.roots[i], dense.roots[i]);
             self.ending[i] = mix(self.ending[i], dense.ending[i]);
+            self.bass[i] = mix(self.bass[i], dense.bass[i]);
             self.partial.pairs[i] = mix(self.partial.pairs[i], dense.partial.pairs[i]);
         }
         for (a, b) in self
@@ -300,6 +331,56 @@ impl ChromaAccumulator {
         }
         self.partial.amplitude = mix(self.partial.amplitude, dense.partial.amplitude);
         self.partial.pitched = mix(self.partial.pitched, dense.partial.pitched);
+    }
+
+    // C major and A natural minor share all seven notes. Only when
+    // this scale explains most of the chroma, use the lowest clear
+    // note across windows to help distinguish the two tonics.
+    fn loop_evidence(&self, chroma: &[f64; 12]) -> [f64; 12] {
+        let total = self.bass.iter().sum::<f64>();
+        if total == 0.0 {
+            return [0.0; 12];
+        }
+        // Only count a bass line as evidence for supporting chords
+        // to the extent that three or more notes sounded together.
+        let windows = &self.partial.cardinality;
+        let all = windows.iter().sum::<f64>();
+        let chords = if all > 0.0 {
+            windows[3..].iter().sum::<f64>() / all
+        } else {
+            0.0
+        };
+        std::array::from_fn(|major| {
+            let minor = (major + 9) % 12;
+            let scale = [0, 2, 4, 5, 7, 9, 11].map(|i| chroma[(major + i) % 12]);
+            let shared = scale.iter().sum::<f64>();
+            let concentration = (10.0 * shared - 9.0).clamp(0.0, 1.0);
+            // In a progression both tonics may get equal time. As all
+            // seven degrees become clear, also compare bass support for
+            // IV and V (F and G vs D and E). A missing degree keeps this
+            // term out of isolated chords and pentatonic figures.
+            let complete = (scale.into_iter().fold(1.0, f64::min) / 0.05).min(1.0);
+            let contrast = |n: usize| self.bass[(major + n) % 12] - self.bass[(minor + n) % 12];
+            let support = (contrast(0) + chords * complete * (contrast(5) + contrast(7))) / total;
+            concentration * (0.25 * support).clamp(-0.1, 0.1)
+        })
+    }
+
+    fn refine_loop(&self, chroma: &[f64; 12], major: &mut [f64; 12], minor: &mut [f64; 12]) {
+        for (i, change) in self.loop_evidence(chroma).into_iter().enumerate() {
+            major[i] += change;
+            minor[(i + 9) % 12] -= change;
+
+            // A flat seventh can belong to a dominant seventh chord.
+            // Let it favor minor only in a riff with a strong tonic and
+            // no clear third of either kind. Fade at 4% of chroma.
+            let thirds = chroma[(i + 3) % 12] + chroma[(i + 4) % 12];
+            let missing = (1.0 - thirds / 0.04).max(0.0);
+            let seventh = (chroma[(i + 10) % 12] / 0.04).min(1.0);
+            let parallel = (0.25 * chroma[i]).min(0.1) * missing * seventh;
+            major[i] -= parallel;
+            minor[i] += parallel;
+        }
     }
 
     fn relative_evidence(&self) -> [f64; 12] {
@@ -394,6 +475,12 @@ impl PartialChords {
 const MAJOR: [f64; 12] = [3.75, 0.0, 2.0, 0.0, 3.0, 2.0, 0.0, 3.5, 0.0, 2.0, 0.0, 2.0];
 const MINOR: [f64; 12] = [3.75, 0.0, 2.0, 3.0, 0.0, 2.0, 0.0, 3.5, 2.0, 0.0, 1.5, 1.0];
 
+// The cut in a cycle has no cadential meaning. Favor a recurring tonic
+// and fifth in major, or the minor third and flat seventh in minor.
+// Allow a flat seventh in major riffs and allow a raised seventh in minor.
+const LOOP_MAJOR: [f64; 12] = [5.0, 0.0, 2.0, 0.0, 3.0, 2.0, 0.0, 4.0, 0.0, 1.5, 1.5, 2.0];
+const LOOP_MINOR: [f64; 12] = [5.0, 0.0, 1.5, 3.5, 0.0, 2.0, 0.0, 3.0, 1.5, 0.0, 2.5, 0.5];
+
 fn centered(values: &[f64; 12]) -> ([f64; 12], f64) {
     let mean = values.iter().sum::<f64>() / 12.0;
     let deviations = values.map(|v| v - mean);
@@ -414,22 +501,19 @@ fn correlations(roots: &[f64; 12], norm: f64, mut profile: [f64; 12], bonus: f64
     })
 }
 
-fn estimate_key(
-    chroma: &[f64; 12],
-    audio: Option<(&ChromaAccumulator, f64)>,
-) -> Option<(Key, f64)> {
+fn estimate_key(chroma: &[f64; 12], audio: Option<Evidence<'_>>) -> Option<(Key, f64)> {
     // Reject isolated notes, dyads and near-uniform distributions before
     // correlation, which would otherwise amplify tiny deviations.
     let (_, spread) = centered(chroma);
     let strongest = chroma.iter().copied().fold(0.0, f64::max);
-    let short = audio.map_or(0.0, |(_, seconds)| short_weight(seconds));
+    let short = audio.map_or(0.0, |a| short_weight(a.seconds));
     let minimum = (strongest * 0.08).max(0.04) * (1.0 - 0.25 * short);
     let prominent = chroma.iter().filter(|&&x| x >= minimum).count();
     if spread < 0.08 || prominent < 3 {
         return None;
     }
 
-    let (roots, bonus) = if let Some((signal, _)) = audio {
+    let (roots, bonus) = if let Some(Evidence { signal, .. }) = audio {
         // Compress sustained bass and lead lines after counting simultaneous notes.
         // A slightly larger exponent gives less influence to weak peaks
         // in short clips, where a single stray note can affect the profile.
@@ -444,20 +528,31 @@ fn estimate_key(
     if norm == 0.0 {
         return None;
     }
-    let mut major = correlations(&values, norm, MAJOR, bonus);
-    let mut minor = correlations(&values, norm, MINOR, bonus);
-    if let Some((signal, seconds)) = audio.filter(|_| prominent > 3) {
-        for (i, support) in signal.relative_evidence().into_iter().enumerate() {
-            let j = (i + 9) % 12;
-            // Reduce the influence of the ending as the profiles separate.
-            // Bound each adjustment so a single chord cannot dominate.
-            let gap = (major[i] - minor[j]).abs();
-            let closing = 0.25 * (1.0 - 0.5 * short);
-            let change = (closing * support / (1.0 + 10.0 * gap)).clamp(-0.05, 0.05);
-            major[i] += change;
-            minor[j] -= change;
+    let cycle = audio.is_some_and(|a| a.profile == KeyProfile::Loop);
+    let (maj, min) = if cycle {
+        (LOOP_MAJOR, LOOP_MINOR)
+    } else {
+        (MAJOR, MINOR)
+    };
+    let mut major = correlations(&values, norm, maj, bonus);
+    let mut minor = correlations(&values, norm, min, bonus);
+    if let Some(audio) = audio.filter(|_| prominent > 3) {
+        let signal = audio.signal;
+        if cycle {
+            signal.refine_loop(chroma, &mut major, &mut minor);
+        } else {
+            for (i, support) in signal.relative_evidence().into_iter().enumerate() {
+                let j = (i + 9) % 12;
+                // Reduce the influence of the ending as the profiles separate.
+                // Bound each adjustment so a single chord cannot dominate.
+                let gap = (major[i] - minor[j]).abs();
+                let closing = 0.25 * (1.0 - 0.5 * short);
+                let change = (closing * support / (1.0 + 10.0 * gap)).clamp(-0.05, 0.05);
+                major[i] += change;
+                minor[j] -= change;
+            }
+            signal.partial.refine(&mut major, &mut minor, audio.seconds);
         }
-        signal.partial.refine(&mut major, &mut minor, seconds);
     }
 
     let mut winner = None;
@@ -497,6 +592,70 @@ fn estimate_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bass_votes_are_bounded_and_require_a_shared_scale() {
+        let mut signal = ChromaAccumulator::default();
+        let chroma = |outside| {
+            let mut bins = [0.0; 12];
+            bins[0] = 0.5 - outside;
+            bins[1] = outside;
+            bins[4] = 0.25;
+            bins[9] = 0.25;
+            bins
+        };
+        assert_eq!(signal.loop_evidence(&chroma(0.0)), [0.0; 12]);
+        signal.bass[0] = 1.0;
+        assert_eq!(signal.loop_evidence(&chroma(0.0))[0], 0.1);
+        assert!((signal.loop_evidence(&chroma(0.05))[0] - 0.05).abs() < 1e-12);
+        assert_eq!(signal.loop_evidence(&chroma(0.15))[0], 0.0);
+        signal.bass[9] = 1.0;
+        assert_eq!(signal.loop_evidence(&chroma(0.0))[0], 0.0);
+        signal.bass[0] = 0.0;
+        assert_eq!(signal.loop_evidence(&chroma(0.0))[0], -0.1);
+    }
+
+    #[test]
+    fn supporting_bass_notes_require_both_a_full_scale_and_chords() {
+        let mut signal = ChromaAccumulator::default();
+        let mut scale = [0.0; 12];
+        for i in [0, 2, 4, 5, 7, 9, 11] {
+            scale[i] = 1.0 / 7.0;
+        }
+        signal.bass[0] = 1.0;
+        signal.bass[9] = 1.0;
+        signal.bass[7] = 1.0;
+        signal.partial.cardinality[1] = 1.0;
+        assert_eq!(signal.loop_evidence(&scale)[0], 0.0);
+        signal.partial.cardinality[3] = 1.0;
+        assert!((signal.loop_evidence(&scale)[0] - 1.0 / 24.0).abs() < 1e-12);
+        scale[0] += scale[11];
+        scale[11] = 0.0;
+        assert_eq!(signal.loop_evidence(&scale)[0], 0.0);
+    }
+
+    #[test]
+    fn a_clear_third_disables_the_flat_seventh_correction() {
+        let signal = ChromaAccumulator::default();
+        let adjust = |third, amount, seventh| {
+            let mut chroma = [0.0; 12];
+            chroma[0] = 0.5;
+            chroma[third] = amount;
+            chroma[7] = 0.5 - amount - seventh;
+            chroma[10] = seventh;
+            let mut major = [0.0; 12];
+            let mut minor = [0.0; 12];
+            signal.refine_loop(&chroma, &mut major, &mut minor);
+            assert_eq!(major[0], -minor[0]);
+            minor[0]
+        };
+        for third in [3, 4] {
+            assert_eq!(adjust(third, 0.0, 0.0), 0.0);
+            assert_eq!(adjust(third, 0.0, 0.08), 0.1);
+            assert_eq!(adjust(third, 0.02, 0.02), 0.025);
+            assert_eq!(adjust(third, 0.04, 0.08), 0.0);
+        }
+    }
 
     #[test]
     fn pair_correction_is_bounded_and_fades_without_changing_the_pair_mean() {
