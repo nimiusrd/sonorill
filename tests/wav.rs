@@ -290,6 +290,63 @@ fn cli_search_recurses_deduplicates_and_skips_unusable_candidates() {
 }
 
 #[test]
+fn cli_work_map_excludes_the_query_work_and_keeps_one_hit_per_other_work() {
+    let root = std::env::temp_dir().join(format!("sonorill-works-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let album = root.join("album");
+    fs::create_dir(&album).unwrap();
+    let manifest = root.join("works.tsv");
+    let query = root.join("query.wav");
+    let audio = wav(&format(1, 1, 8), &[192; 4410]);
+    fs::write(&query, &audio).unwrap();
+    fs::write(root.join("outside.wav"), &audio).unwrap();
+    for name in ["a.wav", "b.wav", "c.wav", "別の曲.wav"] {
+        fs::write(album.join(name), &audio).unwrap();
+    }
+    let search = |rows: &str| {
+        fs::write(&manifest, rows).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_sonorill"))
+            .args([
+                "--similar",
+                "--profile",
+                "sound",
+                "--limit",
+                "2",
+                "--work-map",
+            ])
+            .arg(&manifest)
+            .arg(&query)
+            .arg(&album)
+            .output()
+            .unwrap()
+    };
+    let result = search(concat!(
+        "\u{feff}work\twav\r\nA\tquery.wav\r\nA\talbum/a.wav\r\n",
+        "曲 B\talbum/c.wav\r\n曲 B\talbum/b.wav\r\nC\toutside.wav\r\n",
+    ));
+    let invalid = [
+        "id\twav\n",
+        "work\twav\n\tquery.wav",
+        "work\twav\nA\tquery.wav\tother",
+        "work\twav\nA\tquery.wav\nB\t./query.wav",
+        "work\twav\nA\tmissing.wav",
+        "work\twav\nA\talbum",
+    ]
+    .map(search);
+    fs::remove_dir_all(&root).unwrap();
+
+    assert!(result.status.success(), "{:?}", result.stderr);
+    let json = String::from_utf8(result.stdout).unwrap();
+    assert_eq!(json.matches("\"path\"").count(), 2);
+    assert!(json.contains("b.wav") && json.contains("別の曲.wav"));
+    assert!(
+        invalid
+            .iter()
+            .all(|r| !r.status.success() && r.stdout.is_empty())
+    );
+}
+
+#[test]
 fn cli_rejects_invalid_search_options_before_reading_files() {
     for (option, value, reason) in [
         ("--limit", "0", "positive limit"),
@@ -309,11 +366,12 @@ fn cli_rejects_invalid_search_options_before_reading_files() {
 }
 
 #[test]
-fn cli_rejects_conflicting_or_repeated_search_profiles() {
+fn cli_rejects_conflicting_or_repeated_search_options() {
     for flags in [
         ["--profile", "style", "--weights", "timbre=1"],
         ["--weights", "timbre=1", "--profile", "segment"],
         ["--profile", "balanced", "--profile", "performance"],
+        ["--work-map", "a.tsv", "--work-map", "b.tsv"],
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_sonorill"))
             .arg("--similar")

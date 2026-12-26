@@ -275,6 +275,7 @@ pub struct Match<'a, K> {
 
 /// Return at most `limit` other tracks, best score first, breaking ties by ascending ID.
 /// An unknown query or a query with no comparable candidates returns an empty list.
+/// To exclude alternate recordings of the same work, use [find_similar_by_work].
 ///
 /// ```
 /// use sonorill::{Analyzer, find_similar, SimilarityWeights};
@@ -302,7 +303,7 @@ pub fn find_similar<'a, K: Ord>(
     let Some(seed) = tracks.get(query).filter(|_| limit > 0) else {
         return Vec::new();
     };
-    let mut hits: Vec<_> = tracks
+    let hits: Vec<_> = tracks
         .iter()
         .filter(|(id, _)| *id != query)
         .filter_map(|(id, track)| {
@@ -312,6 +313,68 @@ pub fn find_similar<'a, K: Ord>(
             })
         })
         .collect();
+    best_matches(hits, limit)
+}
+
+/// Find other works when several tracks may represent the same piece.
+///
+/// `work_id` maps each track ID to its work, using your library's metadata.
+/// All versions of the query work are excluded. Each other work contributes
+/// its highest-scoring recording, breaking ties by ascending track ID.
+/// Apply `limit` after grouping. Without work IDs, use [find_similar].
+///
+/// ```
+/// use sonorill::{find_similar_by_work, Analyzer, SimilarityWeights};
+/// use std::collections::BTreeMap;
+///
+/// let mut analyzer = Analyzer::new(8000, 1)?;
+/// analyzer.process(&[0.25, -0.25].repeat(4000))?;
+/// let features = analyzer.finish()?.features().unwrap();
+/// // Equal scores make the first recording ID of each work win.
+/// let catalog = BTreeMap::from([
+///     (("A", 1), features), (("A", 2), features),
+///     (("B", 1), features), (("B", 2), features),
+/// ]);
+/// let hits = find_similar_by_work(
+///     &catalog, &("A", 1), 5, SimilarityWeights::SOUND, |id| id.0,
+/// );
+/// assert_eq!(hits.len(), 1);
+/// assert_eq!(*hits[0].id, ("B", 1));
+/// # Ok::<(), sonorill::Error>(())
+/// ```
+pub fn find_similar_by_work<'a, K: Ord, W: Ord>(
+    tracks: &'a BTreeMap<K, TrackFeatures>,
+    query: &K,
+    limit: usize,
+    weights: SimilarityWeights,
+    work_id: impl Fn(&'a K) -> W,
+) -> Vec<Match<'a, K>> {
+    let Some((key, seed)) = tracks.get_key_value(query).filter(|_| limit > 0) else {
+        return Vec::new();
+    };
+    let source = work_id(key);
+    let mut best = BTreeMap::new();
+    for (id, track) in tracks {
+        if id == key {
+            continue;
+        }
+        let work = work_id(id);
+        if work == source {
+            continue;
+        }
+        let Some(similarity) = seed.similarity(track, weights) else {
+            continue;
+        };
+        // BTreeMap visits the lowest track ID first. Keep it on ties.
+        let hit = best.entry(work).or_insert(Match { id, similarity });
+        if similarity.score > hit.similarity.score {
+            *hit = Match { id, similarity };
+        }
+    }
+    best_matches(best.into_values().collect(), limit)
+}
+
+fn best_matches<K: Ord>(mut hits: Vec<Match<'_, K>>, limit: usize) -> Vec<Match<'_, K>> {
     let compare = |a: &Match<K>, b: &Match<K>| {
         b.similarity
             .score

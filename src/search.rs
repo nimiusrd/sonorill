@@ -1,7 +1,10 @@
 //! WAV collection handling and JSON output for the command-line search.
 
 use crate::number;
-use sonorill::{Analyzer, Error, SimilarityWeights, TrackFeatures, analyze_wav, find_similar};
+use sonorill::{
+    Analyzer, Error, Match, SimilarityWeights, TrackFeatures, analyze_wav, find_similar,
+    find_similar_by_work,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -49,6 +52,7 @@ enum Selection {
 pub fn run(args: impl Iterator<Item = OsString>) -> Result<(), Error> {
     let mut args = args.peekable();
     let mut selection = None;
+    let mut map_path = None;
     let mut limit = 10;
     while let Some(arg) = args.peek().and_then(|a| a.to_str()) {
         match arg {
@@ -59,6 +63,16 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<(), Error> {
                     .and_then(|n| n.to_str()?.parse().ok())
                     .filter(|&n| n > 0)
                     .ok_or_else(|| invalid("expected a positive limit"))?;
+            }
+            "--work-map" => {
+                if map_path.is_some() {
+                    return Err(invalid("specify --work-map only once").into());
+                }
+                args.next();
+                let path = args
+                    .next()
+                    .ok_or_else(|| invalid("expected a work map file"))?;
+                map_path = Some(PathBuf::from(path));
             }
             "--weights" | "--profile" if selection.is_some() => {
                 return Err(invalid("specify --profile or --weights only once").into());
@@ -104,6 +118,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<(), Error> {
         .ok_or_else(|| {
             invalid("expected a query WAV and at least one candidate file or directory")
         })?;
+    let works = map_path.as_deref().map(read_work_map).transpose()?;
     let query = fs::canonicalize(query)?;
     let seed = read_track(&query)?;
     let weights = match selection {
@@ -125,7 +140,53 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<(), Error> {
             Err(e) => eprintln!("sonorill: skipping {}: {e}", path.display()),
         }
     }
-    write_results(&tracks, &query, limit, weights)
+    let hits = if let Some(map) = &works {
+        // A user-supplied ID must never collide with an unlisted file path.
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        enum Work<'a> {
+            Id(&'a str),
+            File(&'a Path),
+        }
+        find_similar_by_work(&tracks, &query, limit, weights, |path| {
+            map.get(path)
+                .map_or(Work::File(path), |name| Work::Id(name))
+        })
+    } else {
+        find_similar(&tracks, &query, limit, weights)
+    };
+    write_results(&query, &hits)
+}
+
+// The map supplies metadata only. It never expands the search beyond the
+// files and directories explicitly passed to --similar.
+fn read_work_map(path: &Path) -> io::Result<BTreeMap<PathBuf, String>> {
+    let data = fs::read_to_string(path)?;
+    let mut lines = data.trim_start_matches('\u{feff}').lines();
+    if lines.next() != Some("work\twav") {
+        return Err(invalid(
+            "expected work and wav columns in a tab-separated file",
+        ));
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut map = BTreeMap::new();
+    for (i, row) in lines.enumerate() {
+        let line = i + 2;
+        let (id, wav) = row
+            .split_once('\t')
+            .filter(|(id, wav)| {
+                !id.trim().is_empty() && !wav.trim().is_empty() && !wav.contains('\t')
+            })
+            .ok_or_else(|| invalid(&format!("invalid work map row on line {line}")))?;
+        let file = fs::canonicalize(parent.join(wav))
+            .map_err(|e| io::Error::new(e.kind(), format!("work map line {line}: {e}")))?;
+        if !file.is_file() {
+            return Err(invalid(&format!("expected a file on work map line {line}")));
+        }
+        if map.insert(file, id.to_owned()).is_some() {
+            return Err(invalid(&format!("duplicate file on work map line {line}")));
+        }
+    }
+    Ok(map)
 }
 
 // Only explicit inputs can be symlinks. Descend through real directories only.
@@ -181,7 +242,8 @@ pub fn demo() -> Result<(), Error> {
         let track = analyzer.finish()?.features().ok_or(Error::EmptyInput)?;
         tracks.insert(PathBuf::from(format!("{hz} Hz, {bpm} BPM")), track);
     }
-    write_results(&tracks, &query, 3, SimilarityWeights::default())
+    let hits = find_similar(&tracks, &query, 3, SimilarityWeights::default());
+    write_results(&query, &hits)
 }
 
 fn write_path(out: &mut impl Write, path: &Path) -> io::Result<()> {
@@ -196,13 +258,7 @@ fn write_path(out: &mut impl Write, path: &Path) -> io::Result<()> {
     write!(out, "\"")
 }
 
-fn write_results(
-    tracks: &BTreeMap<PathBuf, TrackFeatures>,
-    query: &PathBuf,
-    limit: usize,
-    weights: SimilarityWeights,
-) -> Result<(), Error> {
-    let hits = find_similar(tracks, query, limit, weights);
+fn write_results(query: &Path, hits: &[Match<'_, PathBuf>]) -> Result<(), Error> {
     let mut out = BufWriter::new(io::stdout().lock());
     write!(out, "{{\n  \"query\": ")?;
     write_path(&mut out, query)?;

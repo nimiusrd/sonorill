@@ -1,5 +1,6 @@
 use sonorill::{
     Analyzer, Metrics, Report, SECTIONS, SimilarityWeights, TrackFeatures, find_similar,
+    find_similar_by_work,
 };
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
@@ -343,4 +344,63 @@ fn texture_retains_only_finite_bounded_values_at_extreme_rates_and_levels() {
         }
     }
     assert_eq!(analyze(&[0.0; 16000]).texture, Default::default());
+}
+
+#[test]
+fn work_search_selects_the_best_comparable_recording_before_limiting() {
+    let mut report = analyze(&tone(220.0));
+    let mut at = |bpm| {
+        report.rhythm.bpm = bpm;
+        report.features().unwrap()
+    };
+    let tracks = BTreeMap::from([
+        (String::from("a1"), at(Some(120.0))),
+        (String::from("a2"), at(Some(120.0))),
+        (String::from("b1"), at(Some(80.0))),
+        (String::from("b2"), at(Some(121.0))),
+        (String::from("b3"), at(Some(121.0))),
+        (String::from("c1"), at(None)),
+        (String::from("c2"), at(Some(130.0))),
+        (String::from("d1"), at(None)),
+    ]);
+    let weights = SimilarityWeights {
+        tempo: 1,
+        ..SimilarityWeights::ZERO
+    };
+    let search = |name: &str, limit| {
+        find_similar_by_work(&tracks, &name.to_owned(), limit, weights, |id| &id[..1])
+    };
+    let hits = search("a1", 2);
+    assert_eq!(
+        hits.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["b2", "c2"]
+    );
+    assert_eq!(
+        hits[0].similarity,
+        tracks["a1"].similarity(&tracks["b2"], weights).unwrap()
+    );
+    assert_eq!(hits, search("a2", usize::MAX));
+    assert_eq!(hits[..1], search("a1", 1));
+    assert!(search("a1", 0).is_empty());
+    assert!(search("missing", 3).is_empty());
+    assert!(search("d1", 3).is_empty());
+}
+
+#[test]
+fn independent_work_ids_preserve_the_plain_ranking_and_tie_breaks() {
+    let same = features(&tone(440.0));
+    let catalog = BTreeMap::from([(2, same), (4, same), (1, same), (3, same)]);
+    for weights in [
+        SimilarityWeights::SOUND,
+        SimilarityWeights::STYLE,
+        SimilarityWeights::ZERO,
+    ] {
+        for limit in 0..=4 {
+            assert_eq!(
+                find_similar_by_work(&catalog, &2, limit, weights, |id| id),
+                find_similar(&catalog, &2, limit, weights)
+            );
+        }
+        assert!(find_similar_by_work(&catalog, &2, 5, weights, |_| ()).is_empty());
+    }
 }

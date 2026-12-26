@@ -12,12 +12,13 @@ use std::process::ExitCode;
 const USAGE: &str =
     "Usage: sonorill [--waveform] <FILE.wav | - | --demo | --demo-beats | --demo-key>
        sonorill --check-key SECONDS FILE.wav
-       sonorill --similar [--limit N] [--profile NAME | --weights LIST] QUERY.wav FILE_OR_DIR...
+       sonorill --similar [--limit N] [--work-map FILE] [--profile NAME | --weights LIST] QUERY.wav FILE_OR_DIR...
        sonorill --demo-similar
 Analyze a WAV file or standard input (-) and write JSON to standard output.
 
   --check-key  Compare two disjoint estimates, each using SECONDS across four slices
   --similar    Rank WAV files, searching directories recursively
+  --work-map FILE  Exclude the query work and keep one hit per other work (TSV with work and wav)
   --limit N    Return at most N matches (default 10)
   --profile    Choose balanced (default), performance, sound, style or segment
   --weights    Set relative weights, e.g. tempo=3,timbre=1 (others zero)
