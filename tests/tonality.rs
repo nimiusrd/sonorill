@@ -459,6 +459,38 @@ fn loop_tones(notes: &[u8], frames: usize) -> Vec<f32> {
 }
 
 #[test]
+fn parallel_loop_keys_keep_their_mode_across_transpositions_and_cuts() {
+    for (i, &tonic) in PITCH_CLASSES.iter().enumerate() {
+        let c = 48 + i as u8;
+        // Keep the root and fifth fixed. Include the major third in a
+        // dominant seventh chord, then a minor third over the same bass.
+        for (third, mode) in [(4, Mode::Major), (3, Mode::Minor)] {
+            let mut pcm = loop_tones(&[c, c + third, c + 7, c + 10], 11_025);
+            pcm.extend(loop_tones(&[c, c + third, c + 7], 11_025));
+            let result = Tonality::from_loop(11_025, 1, &pcm).unwrap();
+            assert_eq!(result.key, Some(Key { tonic, mode }), "{result:?}");
+            pcm.rotate_left(7_013);
+            assert_eq!(Tonality::from_loop(11_025, 1, &pcm).unwrap(), result);
+        }
+    }
+}
+
+#[test]
+fn an_exposed_third_outweighs_a_conflicting_sixth_in_a_loop() {
+    for (third, sixth, mode) in [(3, 9, Mode::Minor), (4, 8, Mode::Major)] {
+        let mut pcm = loop_tones(&[48, 55], 7_350);
+        pcm.extend(loop_tones(&[48 + third, 48], 3_675));
+        pcm.extend(loop_tones(&[48 + sixth, 48], 3_675));
+        let key = Some(Key { tonic: "C", mode });
+        for gain in [1.0, 0.125] {
+            let samples: Vec<_> = pcm.iter().map(|s| s * gain).collect();
+            let result = Tonality::from_loop(11_025, 1, &samples).unwrap();
+            assert_eq!(result.key, key, "{result:?}");
+        }
+    }
+}
+
+#[test]
 fn pentatonic_loops_follow_the_repeated_tonic_in_both_modes() {
     for (i, &tonic) in PITCH_CLASSES.iter().enumerate() {
         for (offsets, mode) in [

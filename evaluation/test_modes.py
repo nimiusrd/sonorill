@@ -48,6 +48,17 @@ class ModeTests(unittest.TestCase):
         self.assertEqual(result["current"]["exact"], 0)
         self.assertEqual(result["predicted_modes"]["current"], {"major": 2, "minor": 1, "unknown": 1})
 
+    def test_parallel_repairs_do_not_include_abstentions_or_tonic_changes(self):
+        a, m = "A major", "A minor"
+        rows = [(a, m, a), (a, a, m), (a, a, m), (a, None, m), (a, m, "C major"),
+                (a, a, None), (a, None, None)]
+        score = summary(rows, True)["major"]
+        self.assertEqual(score["common"]["parallel_to_exact"], 2)
+        self.assertEqual(score["common"]["exact_to_parallel"], 1)
+        self.assertEqual(score["changed_availability"], 2)
+        self.assertEqual(score["changed_tonic"], 1)
+        self.assertEqual(score["common"]["n"], 4)
+
     def test_each_release_requires_its_own_consensus(self):
         c, a = "C major", "A minor"
         self.assertEqual(agreement((c, a), (c, c)), (c, None))

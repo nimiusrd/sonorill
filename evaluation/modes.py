@@ -1,4 +1,4 @@
-"""Audit minor keys and relative-key mistakes using labeled PCM recordings."""
+"""Audit minor keys, relative keys and parallel keys using labeled PCM recordings."""
 
 import argparse
 from collections import Counter, defaultdict
@@ -57,6 +57,12 @@ def breakdown(records, baseline):
         pairs = list(zip(previous, current, strict=True))
         result["gained_exact"] = sum(a != "exact" and b == "exact" for a, b in pairs)
         result["lost_exact"] = sum(a == "exact" and b != "exact" for a, b in pairs)
+        result["changed_availability"] = sum(
+            (a == "unknown") != (b == "unknown") for a, b in pairs
+        )
+        result["changed_tonic"] = sum(
+            old.split()[0] != new.split()[0] for _, new, old in records if new and old
+        )
         common = [(a, b) for a, b in pairs if "unknown" not in (a, b)]
         result.update(previous=counts(previous), common={
             "n": len(common),
@@ -64,6 +70,8 @@ def breakdown(records, baseline):
             "current": counts(b for _, b in common),
             "relative_to_exact": common.count(("relative", "exact")),
             "exact_to_relative": common.count(("exact", "relative")),
+            "parallel_to_exact": common.count(("parallel", "exact")),
+            "exact_to_parallel": common.count(("exact", "parallel")),
         })
     return result
 

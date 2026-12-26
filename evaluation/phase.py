@@ -42,6 +42,36 @@ def loop_inputs(manifest, divisions, *, include_long=False):
                     yield (group, number, ref), clip
 
 
+def four_bar_clips(source, beats):
+    """Use annotated downbeats, including the final bar up to the end of the file."""
+    if len(beats) not in (48, 64) or any(
+        b["value"]["position"] != i % 4 + 1 or b["value"]["num_beats"] != 4
+        or b["value"]["beat_units"] != 4 for i, b in enumerate(beats)
+    ):
+        raise ValueError("expected 12 or 16 bars in 4/4")
+    rate = source.getframerate()
+    times = [round(b["time"] * rate) for b in beats] + [source.getnframes()]
+    if times[0] != 0 or any(a >= b for a, b in zip(times, times[1:])):
+        raise ValueError("unordered beats or invalid clip boundaries")
+    for i in range(0, len(beats), 16):
+        yield clip_bytes(source, times[i], times[i + 16] - times[i])
+
+
+def bar_inputs(root, divisions):
+    """The recording's global annotation is a proxy for the key of each four-bar phrase."""
+    with guitarset_source(root) as (names, audio, labels):
+        for name in names:
+            data = json.loads(labels.read(name + ".jams"))["annotations"]
+            beats, = [a["data"] for a in data if a["namespace"] == "beat_position"]
+            key = annotated_key(labels, name)
+            with wave.open(io.BytesIO(audio.read(name + "_mic.wav")), "rb") as source:
+                for i, clip in enumerate(four_bar_clips(source, beats)):
+                    group = "first_eight_bars" if i < 2 else "later_bars"
+                    with wave.open(io.BytesIO(clip), "rb") as cycle:
+                        for cut in rotations(cycle, divisions):
+                            yield (group, (name, i), key), cut
+
+
 def adjacent_inputs(manifest):
     """Use the same recordings for every duration. Center the union of each pair."""
     for (number, ref), path in labeled_files(manifest):
@@ -98,6 +128,7 @@ def pair_counts(outcomes):
         "agree": known.count("exact") + known.count("both_correct"),
         "both_correct": known.count("both_correct"),
         "relative_switches": known.count("relative"),
+        "parallel_switches": known.count("parallel"),
     }
 
 
@@ -172,7 +203,7 @@ def evaluate(items, size, baseline=None, *, loop_cli=None, baseline_loop_cli=Non
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("corpus", choices=("loops", "adjacent", "guitarset"))
+    parser.add_argument("corpus", choices=("loops", "adjacent", "guitarset", "bars"))
     parser.add_argument("source", type=Path, help="key/wav TSV or GuitarSet directory")
     parser.add_argument("--seconds", type=int, choices=range(2, 7), help="GuitarSet duration (default 6)")
     parser.add_argument("--divisions", type=int, choices=range(2, 9), help="loop starts (default 3)")
@@ -185,12 +216,19 @@ if __name__ == "__main__":
         parser.error("--baseline-loop-cli requires --loop-cli and excludes --baseline")
     if args.seconds is not None and args.corpus != "guitarset":
         parser.error("--seconds applies only to guitarset")
-    if args.corpus == "loops":
+    if args.include_long and args.corpus != "loops":
+        parser.error("--include-long applies only to loops")
+    if args.corpus == "bars":
+        if not args.loop_cli:
+            parser.error("provide --loop-cli to evaluate four-bar GuitarSet cycles")
+        size = args.divisions or 3
+        items = bar_inputs(args.source, size)
+    elif args.corpus == "loops":
         size = args.divisions or 3
         items = loop_inputs(args.source, size, include_long=args.include_long)
     else:
-        if args.divisions is not None or args.loop_cli or args.include_long:
-            parser.error("loop options apply only to loops")
+        if args.divisions is not None or args.loop_cli:
+            parser.error("loop options apply only to loops and bars")
         size = 2
         items = (guitar_inputs(args.source, args.seconds or 6) if args.corpus == "guitarset"
                  else adjacent_inputs(args.source))

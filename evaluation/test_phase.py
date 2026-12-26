@@ -8,7 +8,9 @@ import unittest
 from unittest.mock import patch
 import wave
 
-from phase import adjacent_inputs, evaluate, guitar_inputs, loop_inputs, rotations, summarize
+from phase import (
+    adjacent_inputs, evaluate, four_bar_clips, guitar_inputs, loop_inputs, rotations, summarize,
+)
 
 
 def audio(frames, rate=4):
@@ -27,6 +29,28 @@ def frames(blob):
 
 
 class PhaseTests(unittest.TestCase):
+    def test_bars_use_annotated_boundaries_and_keep_every_frame_once(self):
+        beats = [{"time": i / 2, "value": {"position": i % 4 + 1, "num_beats": 4,
+                                         "beat_units": 4}} for i in range(48)]
+        original = audio(97)
+        with wave.open(io.BytesIO(original), "rb") as source:
+            clips = list(four_bar_clips(source, beats))
+            self.assertEqual([len(frames(c)) for c in clips], [32, 32, 33])
+            self.assertEqual([x for c in clips for x in frames(c)], frames(original))
+            with self.assertRaisesRegex(ValueError, "bars"):
+                list(four_bar_clips(source, beats[:-1]))
+            beats[16]["time"] = beats[15]["time"]
+            with self.assertRaisesRegex(ValueError, "unordered"):
+                list(four_bar_clips(source, beats))
+
+    def test_one_second_mode_changes_are_separate_from_relative_keys(self):
+        c = "C major"
+        row = (c, [(c, None), ("C minor", None), ("A minor", None), (None, None)])
+        score = summarize([row], False)["current"]
+        self.assertEqual(score["parallel_switches"], 1)
+        self.assertEqual(score["relative_switches"], 1)
+        self.assertEqual(score["available"], 2)
+
     def test_rotations_wrap_stereo_frames_without_rounding_loss(self):
         data = audio(11)
         with wave.open(io.BytesIO(data), "rb") as source:
@@ -104,9 +128,11 @@ class PhaseTests(unittest.TestCase):
         self.assertEqual(score["moved"]["previous"]["unknown"], 3)
         self.assertEqual(score["current"], {
             "available": 3, "agree": 2, "both_correct": 1, "relative_switches": 0,
+            "parallel_switches": 0,
         })
         self.assertEqual(score["common"]["previous"], {
             "available": 2, "agree": 1, "both_correct": 0, "relative_switches": 1,
+            "parallel_switches": 0,
         })
         self.assertEqual(score["common"]["current"]["available"], 2)
         self.assertNotIn("common", summarize(rows, False))

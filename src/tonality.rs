@@ -154,6 +154,68 @@ struct Evidence<'a> {
     profile: KeyProfile,
 }
 
+impl Evidence<'_> {
+    // Signed support for major over minor at an already selected tonic.
+    // Do not change the competition between roots (including relative keys).
+    fn parallel_support(self, chroma: &[f64; 12], root: usize) -> f64 {
+        let pitch = |n: usize| (root + n) % 12;
+        let c = |n| chroma[pitch(n)];
+        let signal = self.signal;
+        let total = signal.bass.iter().sum::<f64>();
+        if total == 0.0 {
+            return 0.0;
+        }
+        let bass = |n| signal.bass[pitch(n)] / total;
+        if self.profile == KeyProfile::Recording {
+            // Keep short cuts and clear thirds out of this tie-break.
+            let context = (self.seconds / 6.0 - 1.0).clamp(0.0, 1.0);
+            let uncertain = (2.0 - c(3).max(c(4)) / 0.08).clamp(0.0, 1.0);
+            let tail = signal.ending.iter().sum::<f64>();
+            if context == 0.0 || uncertain == 0.0 || tail == 0.0 {
+                return 0.0;
+            }
+            // An arbitrary cut can finish on an unrelated chord. Require
+            // tonic support in the whole recording and bass, with the
+            // tonic becoming more prominent towards the end.
+            let end = |n| signal.ending[pitch(n)] / tail;
+            let tonic = c(0).min(bass(0));
+            let grounded = (8.0 * tonic - 1.0).clamp(0.0, 1.0);
+            let arrival = (16.0 * (end(0) - c(0))).clamp(0.0, 1.0);
+            // A raised seventh can occur in minor and a flat seventh in
+            // major. Give more weight to the sixth in both views.
+            let degree = |n| c(n) + end(n);
+            let contrast = degree(9) - degree(8) + 0.5 * (degree(11) - degree(10));
+            return context * uncertain * grounded * arrival * contrast.clamp(-0.2, 0.2);
+        }
+
+        let windows = signal.partial.cardinality.iter().sum::<f64>();
+        if windows == 0.0 {
+            return 0.0;
+        }
+        // A cycle has no meaningful ending. When a third is weak, check
+        // which third actually carries the bass. Count just the excess of
+        // each sixth over the opposing color tones. Without a third, a
+        // leading tone in the bass can also disambiguate the flat seventh.
+        let flat = c(8) + c(10);
+        let sixth = (c(9) - flat).max(0.0) - (c(8) - c(9) - c(11)).max(0.0);
+        let missing = (1.0 - (c(3) + c(4)) / 0.04).max(0.0);
+        let leading = missing * (bass(11) - bass(8)).max(0.0);
+        let mixed = (c(3).min(c(4)) / 0.04).min(1.0);
+        // A clear third takes precedence over a conflicting sixth (e.g.
+        // Dorian). Fade the extra evidence as resolved peaks explain 3/8
+        // to 1/2 of window power, unless the third is absent altogether.
+        let coverage = signal.partial.pitched / windows;
+        let diffuse = (4.0 - 8.0 * coverage).clamp(0.0, 1.0);
+        let support = bass(4) - bass(3) + missing.max(diffuse) * sixth;
+        let independent = (1.0 - mixed) * 2.0 * support;
+
+        // A major third can also come from the tonic's fifth harmonic.
+        // Discount it only with both thirds and a flat sixth or seventh.
+        let conflict = 0.25 * (mixed * diffuse).powi(2) * (flat / 0.04).min(1.0);
+        (independent + leading - conflict).clamp(-0.25, 0.25)
+    }
+}
+
 const MIN_PEAK_SHARE: f64 = 0.01;
 pub(crate) const SHORT_SECONDS: u64 = 8;
 pub(crate) const PHASES: usize = 4;
@@ -571,27 +633,145 @@ fn estimate_key(chroma: &[f64; 12], audio: Option<Evidence<'_>>) -> Option<(Key,
             if score > best {
                 second = best;
                 best = score;
-                winner = Some(Key {
-                    tonic: PITCH_CLASSES[root],
-                    mode,
-                });
+                winner = Some((root, mode));
             } else if score > second {
                 second = score;
             }
         }
     }
-    let margin = best - second;
+    let mut margin = best - second;
     if best < 0.5 || margin < 0.01 {
         return None;
     }
+    let (root, mut mode) = winner?;
+    if let Some(audio) = audio.filter(|_| prominent > 3) {
+        // Require the rival to clear the same margin as the initial
+        // decision. Resolving a conflict cannot increase confidence.
+        let gap = (major[root] - minor[root]).abs();
+        let support = audio.parallel_support(chroma, root);
+        let (rival, advantage) = match mode {
+            Mode::Major => (Mode::Minor, -support - gap),
+            Mode::Minor => (Mode::Major, support - gap),
+        };
+        if advantage >= 0.01 {
+            mode = rival;
+            margin = margin.min(advantage);
+        }
+    }
+    let key = Key {
+        tonic: PITCH_CLASSES[root],
+        mode,
+    };
     // Discount close calls until the top two fits differ by 0.2.
     let confidence = best * (margin / 0.2).min(1.0);
-    Some((winner?, confidence.clamp(0.0, 1.0)))
+    Some((key, confidence.clamp(0.0, 1.0)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_resolution_requires_an_established_tonic_and_an_increase_near_the_end() {
+        let mut c = [0.0; 12];
+        c[0] = 0.5;
+        c[7] = 0.25;
+        c[9] = 0.125;
+        c[11] = 0.125;
+        let mut signal = ChromaAccumulator::default();
+        signal.bass[0] = 1.0;
+        signal.ending = c;
+        let support = |s: &ChromaAccumulator, seconds, chroma: &[f64; 12]| {
+            Evidence {
+                signal: s,
+                seconds,
+                profile: KeyProfile::Recording,
+            }
+            .parallel_support(chroma, 0)
+        };
+        assert_eq!(support(&signal, 12.0, &c), 0.0);
+        signal.ending[0] += 1.0;
+        let major = support(&signal, 12.0, &c);
+        assert!(major > 0.0);
+        assert_eq!(support(&signal, 9.0, &c), major / 2.0);
+        assert_eq!(support(&signal, 6.0, &c), 0.0);
+        for notes in [&mut c, &mut signal.ending] {
+            notes.swap(8, 9);
+            notes.swap(10, 11);
+        }
+        assert_eq!(support(&signal, 12.0, &c), -major);
+        signal.bass.swap(0, 7);
+        assert_eq!(support(&signal, 12.0, &c), 0.0);
+    }
+
+    #[test]
+    fn resolving_a_mixed_third_keeps_the_tonic_and_caps_confidence() {
+        for (i, &tonic) in PITCH_CLASSES.iter().enumerate() {
+            // Tonic, both thirds, fifth and flat seventh. Only the
+            // proportion explained by resolved pitches changes.
+            let mut chroma = [6., 0., 0., 1., 2., 0., 0., 4., 0., 0., 3., 0.];
+            chroma.rotate_right(i);
+            let chroma = chroma.map(|x| x / 16.0);
+            let at = |coverage| {
+                let mut signal = ChromaAccumulator {
+                    roots: chroma.map(|x| x * x),
+                    ..Default::default()
+                };
+                signal.bass[i] = 1.0;
+                signal.partial.cardinality[5] = 1.0;
+                signal.partial.pitched = coverage;
+                let audio = Evidence {
+                    signal: &signal,
+                    seconds: 4.0,
+                    profile: KeyProfile::Loop,
+                };
+                estimate_key(&chroma, Some(audio)).unwrap()
+            };
+            let (clear, original) = at(0.75);
+            let (diffuse, adjusted) = at(0.25);
+            assert_eq!(
+                clear,
+                Key {
+                    tonic,
+                    mode: Mode::Major
+                }
+            );
+            assert_eq!(
+                diffuse,
+                Key {
+                    tonic,
+                    mode: Mode::Minor
+                }
+            );
+            assert!(adjusted > 0.0 && adjusted <= original);
+        }
+    }
+
+    #[test]
+    fn mixed_thirds_alone_cannot_overrule_a_major_loop() {
+        let mut signal = ChromaAccumulator::default();
+        signal.bass[0] = 1.0;
+        signal.partial.cardinality[3] = 1.0;
+        let support = |s: &ChromaAccumulator, flat| {
+            let mut c = [0.0; 12];
+            c[0] = 0.5 - flat;
+            c[3] = 0.0625;
+            c[4] = 0.1875;
+            c[7] = 0.25;
+            c[10] = flat;
+            Evidence {
+                signal: s,
+                seconds: 4.0,
+                profile: KeyProfile::Loop,
+            }
+            .parallel_support(&c, 0)
+        };
+        signal.partial.pitched = 0.375;
+        assert_eq!(support(&signal, 0.0), 0.0);
+        assert!(support(&signal, 0.1) < 0.0);
+        signal.partial.pitched = 0.5;
+        assert_eq!(support(&signal, 0.1), 0.0);
+    }
 
     #[test]
     fn bass_votes_are_bounded_and_require_a_shared_scale() {

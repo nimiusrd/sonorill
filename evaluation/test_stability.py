@@ -46,9 +46,24 @@ class StabilityTest(unittest.TestCase):
             return [{"key": k, "key_conf": 0.6 if k else 0.0} for k in keys]
         current = make(["C major", "C minor", "A minor", "C major"])
         previous = make(["C major", "A minor", None, "C major"])
-        self.assertEqual(summarize(current, previous)["relative_switches"], {
+        result = summarize(current, previous)
+        self.assertEqual(result["changed_availability"], 1)
+        self.assertEqual(result["changed_tonic"], 1)
+        self.assertEqual(result["changed_mode_only"], 0)
+        self.assertEqual(result["relative_switches"], {
             "current": 1, "baseline": 1, "common": {"available": 1, "baseline": 1, "current": 0}
         })
+
+    def test_parallel_switches_do_not_include_relative_keys_or_unclassified_views(self):
+        labels = ["C major", "C minor", "C major", "A minor", None, "C minor", None, None]
+        rows = [{"key": key, "key_conf": 1.0} for key in labels]
+        self.assertEqual(summarize(rows)["parallel_switches"], {"current": 1})
+        self.assertEqual(summarize(rows)["relative_switches"], {"current": 1})
+        baseline = [{**r, "key": "C major"} if r["key"] == "C minor" else r for r in rows]
+        result = summarize(rows, baseline)
+        self.assertEqual(result["changed_mode_only"], 2)
+        self.assertEqual(result["thresholds"][0]["common"]["lost"], 1)
+        self.assertEqual(summarize(baseline, rows)["thresholds"][0]["common"]["gained"], 1)
 
     def test_same_number_of_predictions_can_cover_different_pairs(self):
         strong = {"key": "C major", "key_conf": 0.5}
@@ -62,7 +77,8 @@ class StabilityTest(unittest.TestCase):
         self.assertEqual(result["thresholds"][2], {
             "minimum": 0.1, "current": {"available": 2, "agree": 1},
             "baseline": {"available": 1, "agree": 1},
-            "common": {"available": 1, "baseline_agree": 1, "current_agree": 0},
+            "common": {"available": 1, "baseline_agree": 1, "current_agree": 0,
+                       "gained": 0, "lost": 1},
         })
         self.assertEqual(result["thresholds"][-1]["common"]["available"], 0)
         self.assertNotIn("baseline", summarize(current)["thresholds"][0])

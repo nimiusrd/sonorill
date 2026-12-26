@@ -72,20 +72,29 @@ def summarize(reports, previous=None):
                 "available": len(common),
                 "baseline_agree": sum(x for x, _ in common),
                 "current_agree": sum(y for _, y in common),
+                "gained": common.count((False, True)),
+                "lost": common.count((True, False)),
             })
         rows.append(row)
-    current = matches(reports, 0, "relative")
-    relative = {"current": current.count(True)}
+    result = {"recordings": len(reports) // 4, "pairs": len(reports) // 2, "thresholds": rows}
     if previous is not None:
-        old = matches(previous, 0, "relative")
-        common = shared(old, current)
-        relative.update(baseline=old.count(True), common={
-            "available": len(common),
-            "baseline": sum(a for a, _ in common),
-            "current": sum(b for _, b in common),
-        })
-    return {"recordings": len(reports) // 4, "pairs": len(reports) // 2,
-            "relative_switches": relative, "thresholds": rows}
+        keys = [(a["key"], b["key"]) for a, b in zip(previous, reports, strict=True)]
+        result["changed_availability"] = sum((a is None) != (b is None) for a, b in keys)
+        result["changed_tonic"] = sum(a.split()[0] != b.split()[0] for a, b in keys if a and b)
+        result["changed_mode_only"] = sum(relation(a, b) == "parallel" for a, b in keys if a and b)
+    for kind in ("relative", "parallel"):
+        current = matches(reports, 0, kind)
+        switches = {"current": current.count(True)}
+        if previous is not None:
+            old = matches(previous, 0, kind)
+            common = shared(old, current)
+            switches.update(baseline=old.count(True), common={
+                "available": len(common),
+                "baseline": sum(a for a, _ in common),
+                "current": sum(b for _, b in common),
+            })
+        result[kind + "_switches"] = switches
+    return result
 
 
 def evaluate(paths, baseline=None, *, seconds=20, starts=DEFAULT_STARTS):
