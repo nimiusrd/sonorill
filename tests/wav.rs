@@ -262,7 +262,7 @@ fn cli_search_recurses_deduplicates_and_skips_unusable_candidates() {
             .unwrap()
     };
     let result = search(&[], &query);
-    let profiles = ["balanced", "performance", "style", "segment"]
+    let profiles = ["balanced", "performance", "sound", "style", "segment"]
         .map(|name| search(&["--profile", name, "--limit", "1"], &query));
     let missing = search(&["--weights", "tempo=1"], &query);
     let quiet = search(&[], &silent);

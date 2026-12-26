@@ -1,0 +1,216 @@
+//! Short-time changes used for comparing recordings. Both accumulators
+//! have fixed size and reuse transforms already needed by the analyzer.
+
+use crate::FFT_SIZE;
+
+const BANDS: usize = 24;
+const BINS: usize = 12;
+const STRIDE: usize = 3;
+const LAGS: usize = BINS * STRIDE;
+
+/// Acoustic detail beyond the average spectrum and detected beats.
+/// Missing measurements do not contribute to the corresponding comparisons.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Texture {
+    /// Mean absolute change of relative band amplitudes per half-FFT hop,
+    /// weighted by the fourth root of window power. The first band is below
+    /// 62.5 Hz, then third-octaves, with an open upper band. Each value is
+    /// in 0..=1. None without two non-silent windows.
+    pub spectral_change: Option<[f64; BANDS]>,
+    /// Centered autocorrelation of onset strength in −1..=1. Groups of
+    /// three lags (about 10–30, 40–60, …, 340–360 ms). None without about
+    /// one second of measurements, a suitable time base or enough variation.
+    pub onset_correlation: Option<[f64; BINS]>,
+}
+
+pub(crate) struct SpectralChange {
+    ends: [usize; BANDS],
+    previous: Option<[f64; BANDS]>,
+    change: [f64; BANDS],
+    weight: f64,
+}
+
+impl SpectralChange {
+    pub(crate) fn new(rate: u32) -> Self {
+        // Precompute exclusive FFT bin boundaries, including Nyquist once.
+        let bins = FFT_SIZE / 2 + 1;
+        let ends = std::array::from_fn(|i| {
+            if i == BANDS - 1 {
+                return bins;
+            }
+            let hz = 62.5 * (i as f64 / 3.0).exp2();
+            ((hz * FFT_SIZE as f64 / f64::from(rate)).ceil() as usize).min(bins)
+        });
+        Self {
+            ends,
+            previous: None,
+            change: [0.0; BANDS],
+            weight: 0.0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, power: &[f64]) {
+        let mut start = 0;
+        let mut total = 0.0;
+        let amplitudes = self.ends.map(|end| {
+            let energy = power[start..end].iter().sum::<f64>();
+            start = end;
+            total += energy;
+            energy.sqrt()
+        });
+        if total == 0.0 {
+            return;
+        }
+        let sum = amplitudes.iter().sum::<f64>();
+        let current = amplitudes.map(|a| a / sum);
+        if let Some(last) = self.previous.replace(current) {
+            let weight = total.sqrt().sqrt();
+            for i in 0..BANDS {
+                self.change[i] += weight * (current[i] - last[i]).abs();
+            }
+            self.weight += weight;
+        }
+    }
+
+    pub(crate) fn finish(self) -> Option<[f64; BANDS]> {
+        (self.weight > 0.0).then(|| self.change.map(|x| x / self.weight))
+    }
+}
+
+pub(crate) struct OnsetCorrelation {
+    count: u64,
+    sum: f64,
+    squares: f64,
+    first: [f64; LAGS],
+    recent: [f64; LAGS],
+    products: [f64; LAGS],
+}
+
+impl OnsetCorrelation {
+    pub(crate) fn new() -> Self {
+        Self {
+            count: 0,
+            sum: 0.0,
+            squares: 0.0,
+            first: [0.0; LAGS],
+            recent: [0.0; LAGS],
+            products: [0.0; LAGS],
+        }
+    }
+
+    pub(crate) fn push(&mut self, strength: f64) {
+        if self.count < LAGS as u64 {
+            self.first[self.count as usize] = strength;
+        }
+        self.count += 1;
+        self.sum += strength;
+        self.squares += strength * strength;
+        for (dot, &previous) in self.products.iter_mut().zip(&self.recent) {
+            *dot += strength * previous;
+        }
+        self.recent.rotate_right(1);
+        self.recent[0] = strength;
+    }
+
+    pub(crate) fn finish(self, hop_seconds: f64) -> Option<[f64; BINS]> {
+        if self.count < 100 || (hop_seconds - 0.01).abs() > 0.0005 {
+            return None;
+        }
+        let n = self.count as f64;
+        let mean = self.sum / n;
+        let variance = self.squares - self.sum * mean;
+        if variance <= 1e-10 * self.squares {
+            return None;
+        }
+        // At lag k the two overlapping slices omit the first and last k
+        // values respectively. Center their dot product with the global
+        // mean without retaining the full sequence.
+        let mut omitted = 0.0;
+        let mut bins = [0.0; BINS];
+        for (i, dot) in self.products.into_iter().enumerate() {
+            omitted += self.first[i] + self.recent[i];
+            let lag = (i + 1) as f64;
+            let centered = dot - mean * (2.0 * self.sum - omitted) + (n - lag) * mean * mean;
+            bins[i / STRIDE] += (centered / variance).clamp(-1.0, 1.0) / STRIDE as f64;
+        }
+        Some(bins)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changes_use_real_band_edges_and_ignore_gain_and_empty_windows() {
+        let mut signal = SpectralChange::new(4096);
+        let mut bins = [0.0; FFT_SIZE / 2 + 1];
+        bins[62] = 1.0;
+        signal.push(&bins);
+        bins[62] = 0.0;
+        signal.push(&bins);
+        bins[63] = 16.0;
+        signal.push(&bins);
+        bins[63] = 1.0;
+        signal.push(&bins);
+        let change = signal.finish().unwrap();
+        assert_eq!(change[..2], [2.0 / 3.0; 2]);
+        assert_eq!(change[2..], [0.0; BANDS - 2]);
+    }
+
+    #[test]
+    fn one_window_is_insufficient_and_nyquist_is_counted() {
+        let mut bins = [0.0; FFT_SIZE / 2 + 1];
+        bins[0] = 1.0;
+        let mut first = SpectralChange::new(48_000);
+        first.push(&bins);
+        assert_eq!(first.finish(), None);
+
+        let mut both = SpectralChange::new(48_000);
+        both.push(&bins);
+        bins.reverse();
+        both.push(&bins);
+        let measures = both.finish().unwrap();
+        assert_eq!(measures[0], 1.0);
+        assert_eq!(measures[BANDS - 1], 1.0);
+        assert_eq!(measures.iter().sum::<f64>(), 2.0);
+    }
+
+    #[test]
+    fn streaming_correlation_agrees_with_centering_every_value_offline() {
+        // Nonzero mean and different endpoints catch off-by-one errors in the
+        // prefix and suffix sums. The stream spans several history lengths.
+        let mut tracker = OnsetCorrelation::new();
+        let mut series: Vec<_> = (0..173)
+            .map(|i| 0.35 + f64::from((i * 19) % 17) / 23.0)
+            .collect();
+        for &value in &series {
+            tracker.push(value);
+        }
+        let actual = tracker.finish(0.01).unwrap();
+        let mean = series.iter().sum::<f64>() / series.len() as f64;
+        for x in &mut series {
+            *x -= mean;
+        }
+        let norm = series.iter().map(|x| x * x).sum::<f64>();
+        let mut expected = [0.0; BINS];
+        for lag in 1..=LAGS {
+            let dot: f64 = series.iter().zip(&series[lag..]).map(|(x, y)| x * y).sum();
+            expected[(lag - 1) / STRIDE] += dot / norm / STRIDE as f64;
+        }
+        for (x, y) in actual.into_iter().zip(expected) {
+            assert!((x - y).abs() < 1e-12, "{x} vs {y}");
+        }
+    }
+
+    #[test]
+    fn correlation_requires_a_suitable_clock_length_and_variance() {
+        for (n, hop, step) in [(99, 0.01, 1.0), (200, 0.03, 1.0), (240, 0.01, 0.0)] {
+            let mut tracker = OnsetCorrelation::new();
+            for i in 0..n {
+                tracker.push(0.7 + step * f64::from(i % 3));
+            }
+            assert!(tracker.finish(hop).is_none());
+        }
+    }
+}

@@ -1,3 +1,4 @@
+use crate::texture::{SpectralChange, Texture};
 use crate::tonality::{ChromaAccumulator, Tonality};
 use std::f64::consts::{PI, TAU};
 
@@ -164,6 +165,7 @@ pub(crate) struct SpectralAnalyzer {
     window_power: Vec<f64>,
     pitch_window: Option<PitchWindow>,
     chroma: ChromaAccumulator,
+    change: SpectralChange,
 }
 
 impl SpectralAnalyzer {
@@ -182,6 +184,7 @@ impl SpectralAnalyzer {
             window_power: vec![0.0; FFT_SIZE / 2 + 1],
             pitch_window: PitchWindow::new(rate, channels),
             chroma: ChromaAccumulator::default(),
+            change: SpectralChange::new(rate),
         }
     }
 
@@ -195,13 +198,7 @@ impl SpectralAnalyzer {
     }
 
     fn analyze_window(&mut self) {
-        // At low rates, the same transform serves both summaries.
-        let power = if self.pitch_window.is_some() {
-            &mut self.power
-        } else {
-            self.window_power.fill(0.0);
-            &mut self.window_power
-        };
+        self.window_power.fill(0.0);
         // Combine powers, so opposite-polarity stereo cannot cancel out.
         for ch in 0..self.channels {
             let input = self
@@ -209,17 +206,18 @@ impl SpectralAnalyzer {
                 .chunks_exact(self.channels)
                 .zip(&self.window)
                 .map(|(frame, w)| f64::from(frame[ch]) * w);
-            self.fft.add_power(input, power);
+            self.fft.add_power(input, &mut self.window_power);
         }
+        for (sum, power) in self.power.iter_mut().zip(&self.window_power) {
+            *sum += power;
+        }
+        self.change.push(&self.window_power);
         if let Some(pitch) = &mut self.pitch_window {
             pitch.append_hop(&self.input, self.channels);
             if pitch.samples.len() == FFT_SIZE * self.channels {
                 self.analyze_pitch_window();
             }
         } else {
-            for (sum, power) in self.power.iter_mut().zip(&self.window_power) {
-                *sum += power;
-            }
             self.chroma
                 .add_window(&self.window_power, f64::from(self.rate) / FFT_SIZE as f64);
         }
@@ -242,7 +240,7 @@ impl SpectralAnalyzer {
         }
     }
 
-    pub(crate) fn finish(mut self, frames: u64) -> (Spectrum, Tonality) {
+    pub(crate) fn finish(mut self, frames: u64, texture: &mut Texture) -> (Spectrum, Tonality) {
         while self.filled > 0 {
             self.input[self.filled * self.channels..].fill(0.0);
             self.analyze_window();
@@ -254,6 +252,7 @@ impl SpectralAnalyzer {
         {
             self.analyze_pitch_window();
         }
+        texture.spectral_change = self.change.finish();
         let mut result = Spectrum {
             dominant_hz: None,
             centroid_hz: None,

@@ -264,3 +264,83 @@ fn relative_beat_intervals_are_continuous_at_bin_edges_and_bound_long_rests() {
     assert!(compare(with_gap(8_000)) < 0.9);
     assert_eq!(compare(with_gap(16_000)), compare(with_gap(24_000)));
 }
+
+#[test]
+fn moving_between_tones_in_one_band_is_distinct_from_holding_each_tone() {
+    let make = |switch_after: usize, low: f64, high: f64| {
+        let mut stream = Analyzer::new(44_100, 1).unwrap();
+        for i in 0..(4 * 44_100) {
+            let hz = if (i / switch_after).is_multiple_of(2) {
+                low
+            } else {
+                high
+            };
+            stream
+                .process(&[(0.5 * (TAU * hz * i as f64 / 44_100.0).sin()) as f32])
+                .unwrap();
+        }
+        stream.finish().unwrap()
+    };
+    // Different pitches with similar motion versus the same pitches held
+    // for two seconds each. All four tones lie in the 500–2000 Hz band.
+    let seed = make(4410, 600.0, 1400.0);
+    let moving = make(4410, 620.0, 1420.0);
+    let sustained = make(88_200, 600.0, 1400.0);
+    for r in [&seed, &moving, &sustained] {
+        assert!(r.spectrum.band_power[3] > 0.99);
+        assert!(r.texture.spectral_change.is_some());
+    }
+    let tracks = BTreeMap::from([
+        ("seed", seed.features().unwrap()),
+        ("moving", moving.features().unwrap()),
+        ("held", sustained.features().unwrap()),
+    ]);
+    let hits = find_similar(&tracks, &"seed", 2, SimilarityWeights::SOUND);
+    assert_eq!(*hits[0].id, "moving", "{hits:?}");
+    assert!(hits[0].similarity.timbre > hits[1].similarity.timbre);
+}
+
+#[test]
+fn attack_timing_counts_even_without_beats_and_missing_measurements_are_neutral() {
+    let mut report = analyze(&pulse(330.0, 120));
+    let mut attacks = vec![0.0; 8000 * 5];
+    for sample in attacks.iter_mut().step_by(2000) {
+        *sample = 0.9;
+    }
+    let texture = analyze(&attacks).texture;
+    assert!(texture.onset_correlation.is_some());
+    assert!(report.texture.onset_correlation.is_some());
+
+    // Hold all other descriptors constant, including the absent beat list.
+    report.rhythm = Default::default();
+    let seed = report.features().unwrap();
+    report.texture.onset_correlation = texture.onset_correlation;
+    let comparison = seed
+        .similarity(&report.features().unwrap(), SimilarityWeights::STYLE)
+        .unwrap();
+    assert_eq!(comparison.tempo, None);
+    assert!(comparison.rhythm < 0.99);
+    assert_eq!(comparison.timbre, 1.0);
+    report.texture = Default::default();
+    let fallback = seed
+        .similarity(&report.features().unwrap(), SimilarityWeights::STYLE)
+        .unwrap();
+    assert_eq!(fallback.score, 1.0);
+}
+
+#[test]
+fn texture_retains_only_finite_bounded_values_at_extreme_rates_and_levels() {
+    for rate in [1, 8_000, 44_100, 96_000, u32::MAX] {
+        let mut stream = Analyzer::new(rate, 1).unwrap();
+        stream
+            .process(&[f32::MAX, -f32::MAX, 0.0, 0.0].repeat(12_000))
+            .unwrap();
+        let t = stream.finish().unwrap().texture;
+        let bands = t.spectral_change.unwrap();
+        assert!(bands.iter().all(|x| (0.0..=1.0).contains(x)));
+        if let Some(c) = t.onset_correlation {
+            assert!(c.iter().all(|x| (-1.0..=1.0).contains(x)));
+        }
+    }
+    assert_eq!(analyze(&[0.0; 16000]).texture, Default::default());
+}

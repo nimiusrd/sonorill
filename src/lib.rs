@@ -19,6 +19,7 @@ mod metrics;
 mod rhythm;
 mod similarity;
 mod spectrum;
+mod texture;
 mod tonality;
 mod wav;
 mod waveform;
@@ -28,6 +29,7 @@ pub use metrics::{Metrics, SECTIONS};
 pub use rhythm::Rhythm;
 pub use similarity::{Match, Similarity, SimilarityWeights, TrackFeatures, find_similar};
 pub use spectrum::{BAND_EDGES_HZ, FFT_SIZE, Spectrum};
+pub use texture::Texture;
 pub use tonality::{Key, KeyCheck, Mode, PITCH_CLASSES, Tonality};
 pub use wav::{analyze_wav, check_wav_key};
 pub use waveform::{Envelope, Waveform};
@@ -62,6 +64,8 @@ pub struct Report {
     pub rhythm: Rhythm,
     /// Octave-folded pitch content and estimated global key.
     pub tonality: Tonality,
+    /// Changes in spectral balance and short-term onset timing.
+    pub texture: Texture,
     /// Relative musical attributes and level contour used for comparison.
     pub metrics: Metrics,
 }
@@ -196,8 +200,9 @@ impl Analyzer {
             return Err(Error::EmptyInput);
         }
         self.end_silence();
-        let (spectrum, tonality) = self.spectrum.finish(self.frames);
-        let (rhythm, attacks) = self.rhythm.finish(&spectrum);
+        let mut texture = Texture::default();
+        let (spectrum, tonality) = self.spectrum.finish(self.frames, &mut texture);
+        let (rhythm, attacks) = self.rhythm.finish(&spectrum, &mut texture);
         let mut report = Report {
             sample_rate: self.sample_rate,
             channels: self.channels,
@@ -209,6 +214,7 @@ impl Analyzer {
             spectrum,
             rhythm,
             tonality,
+            texture,
             metrics: Metrics::default(),
         };
         report.metrics = self.levels.finish(&report, attacks);

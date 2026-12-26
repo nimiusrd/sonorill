@@ -4,6 +4,7 @@
 mod pulse;
 
 use crate::spectrum::Fft;
+use crate::texture::{OnsetCorrelation, Texture};
 use crate::{SILENCE_PEAK, Spectrum};
 use std::f64::consts::TAU;
 
@@ -42,6 +43,7 @@ pub(crate) struct RhythmAnalyzer {
     previous: Vec<f64>,
     history: [f64; 5],
     onsets: Vec<Onset>,
+    correlation: OnsetCorrelation,
 }
 
 impl RhythmAnalyzer {
@@ -72,6 +74,7 @@ impl RhythmAnalyzer {
             previous: vec![0.0; n / 2 + 1],
             history: [0.0; 5],
             onsets: Vec::new(),
+            correlation: OnsetCorrelation::new(),
         }
     }
 
@@ -122,6 +125,7 @@ impl RhythmAnalyzer {
         // Suppress the recent noise floor and small changes in steady tones.
         let background = self.history.iter().sum::<f64>() / self.history.len() as f64;
         let strength = (flux - 0.7 * background).max(0.0);
+        self.correlation.push(if cut { 0.0 } else { strength });
         self.history.rotate_left(1);
         self.history[self.history.len() - 1] = flux;
         if !cut && strength > 0.16 * strongest {
@@ -171,7 +175,7 @@ impl RhythmAnalyzer {
         }
     }
 
-    pub(crate) fn finish(mut self, spectrum: &Spectrum) -> (Rhythm, usize) {
+    pub(crate) fn finish(mut self, spectrum: &Spectrum, texture: &mut Texture) -> (Rhythm, usize) {
         if self.subframe > 0 {
             self.filled += 1;
         }
@@ -185,6 +189,8 @@ impl RhythmAnalyzer {
             self.analyze_window(Some(before));
         }
 
+        let hop = self.hop as f64 * f64::from(self.stride) / f64::from(self.rate);
+        texture.onset_correlation = self.correlation.finish(hop);
         // Near DC or Nyquist the carrier itself can look like repeated
         // attacks in a short energy envelope.
         let nyquist = f64::from(self.rate) / 2.0;

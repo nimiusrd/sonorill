@@ -19,7 +19,7 @@ Analyze a WAV file or standard input (-) and write JSON to standard output.
   --check-key  Compare two disjoint estimates, each using SECONDS across four slices
   --similar    Rank WAV files, searching directories recursively
   --limit N    Return at most N matches (default 10)
-  --profile    Choose balanced (default), performance, style or segment
+  --profile    Choose balanced (default), performance, sound, style or segment
   --weights    Set relative weights, e.g. tempo=3,timbre=1 (others zero)
                Defaults: timbre=30,harmony=20,tempo=15,rhythm=10,energy=10,structure=15
   --demo-similar  Compare four synthetic tracks

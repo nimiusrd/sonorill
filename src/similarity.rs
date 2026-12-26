@@ -1,6 +1,6 @@
 //! Compare track summaries without retaining samples, waveforms or beat lists.
 
-use crate::{BAND_EDGES_HZ, Metrics, PITCH_CLASSES, Report, SECTIONS, SILENCE_PEAK};
+use crate::{BAND_EDGES_HZ, Metrics, PITCH_CLASSES, Report, SECTIONS, SILENCE_PEAK, Texture};
 use std::collections::BTreeMap;
 
 // Sixth-beat resolution covers both binary and triplet divisions.
@@ -11,6 +11,7 @@ const INTERVAL_BINS: usize = 4 * STEPS_PER_BEAT;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TrackFeatures {
     metrics: Metrics,
+    texture: Texture,
     bands: [f64; BAND_EDGES_HZ.len()],
     chroma: Option<[f64; PITCH_CLASSES.len()]>,
     bpm: Option<f64>,
@@ -24,6 +25,7 @@ impl Report {
         let chroma = self.tonality.chroma;
         (self.peak > SILENCE_PEAK).then(|| TrackFeatures {
             metrics: self.metrics,
+            texture: self.texture,
             bands: self.spectrum.band_power,
             chroma: chroma.iter().any(|&p| p > 0.0).then_some(chroma),
             bpm: self.rhythm.bpm,
@@ -59,13 +61,13 @@ impl Report {
 /// Relative importance of each similarity component. Set a weight to zero to omit it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SimilarityWeights {
-    /// Spectral balance (default 30).
+    /// Spectral balance and change (default 30).
     pub timbre: u16,
     /// Pitch-class overlap (default 20).
     pub harmony: u16,
     /// BPM proximity (default 15).
     pub tempo: u16,
-    /// Pulse, density and relative beat intervals (default 10).
+    /// Onset timing, pulse, density and relative beat intervals (default 10).
     pub rhythm: u16,
     /// Intensity (default 10).
     pub energy: u16,
@@ -104,14 +106,24 @@ impl SimilarityWeights {
         structure: 5,
     };
 
-    /// Emphasize rhythmic feel across pieces, ignoring absolute pitch classes.
-    pub const STYLE: Self = Self {
-        timbre: 10,
-        harmony: 0,
+    /// Emphasize spectral changes and balance across different recordings.
+    pub const SOUND: Self = Self {
+        timbre: 65,
+        harmony: 5,
         tempo: 5,
-        rhythm: 55,
+        rhythm: 10,
+        energy: 10,
+        structure: 5,
+    };
+
+    /// Compare level contours and rhythmic feel across pieces without absolute pitch classes.
+    pub const STYLE: Self = Self {
+        timbre: 15,
+        harmony: 0,
+        tempo: 10,
+        rhythm: 25,
         energy: 15,
-        structure: 15,
+        structure: 35,
     };
 
     /// Match excerpts of the same recording. Put more weight on tempo when
@@ -151,13 +163,13 @@ impl Default for SimilarityWeights {
 pub struct Similarity {
     /// Weighted mean over the available components.
     pub score: f64,
-    /// Spectral band overlap, brightness and bass.
+    /// Spectral changes, band overlap, brightness and bass.
     pub timbre: f64,
     /// Absolute pitch-class overlap, if both tracks have chroma.
     pub harmony: Option<f64>,
     /// Closeness on a log scale, if both tracks have BPM.
     pub tempo: Option<f64>,
-    /// Pulse regularity, density and relative beat intervals when available.
+    /// Onset correlation, pulse regularity, density and relative beat intervals when available.
     pub rhythm: f64,
     /// Overall intensity.
     pub energy: f64,
@@ -179,9 +191,22 @@ impl TrackFeatures {
     /// or all weights are zero. Missing tempo or chroma never counts as agreement.
     pub fn similarity(&self, other: &Self, weights: SimilarityWeights) -> Option<Similarity> {
         let (a, b) = (&self.metrics, &other.metrics);
-        let timbre = 0.6 * overlap(&self.bands, &other.bands)
+        let balance = 0.6 * overlap(&self.bands, &other.bands)
             + 0.25 * (1.0 - (a.brightness - b.brightness).abs())
             + 0.15 * (1.0 - (a.bass - b.bass).abs());
+        // Changes are typically smaller than the band levels themselves.
+        // Keep the static balance for sustained notes and very short clips.
+        let timbre = match (
+            &self.texture.spectral_change,
+            &other.texture.spectral_change,
+        ) {
+            (Some(x), Some(y)) => {
+                let change = (1.0 - 2.0 * distance(x, y)).max(0.0);
+                let activity = x.iter().sum::<f64>() + y.iter().sum::<f64>();
+                balance + 0.75 * (5.0 * activity).min(1.0) * (change - balance)
+            }
+            _ => balance,
+        };
         let harmony = self
             .chroma
             .as_ref()
@@ -195,6 +220,13 @@ impl TrackFeatures {
         let rhythm = match (&self.intervals, &other.intervals) {
             (Some(x), Some(y)) => 0.6 * overlap(x, y) + 0.4 * pulse,
             _ => pulse,
+        };
+        let rhythm = match (
+            &self.texture.onset_correlation,
+            &other.texture.onset_correlation,
+        ) {
+            (Some(x), Some(y)) => rhythm * (1.0 - 0.5 * distance(x, y)).max(0.0),
+            _ => rhythm,
         };
         let energy = 1.0 - (a.energy - b.energy).abs();
         let contour = distance(&a.level_contour, &b.level_contour) / SECTIONS as f64;

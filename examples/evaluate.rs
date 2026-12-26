@@ -62,6 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fixed = [
         ("default", default),
         ("performance", SimilarityWeights::PERFORMANCE),
+        ("sound", SimilarityWeights::SOUND),
         ("style", SimilarityWeights::STYLE),
         (
             "timbre_only",
