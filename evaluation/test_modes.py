@@ -10,7 +10,10 @@ from unittest.mock import Mock, patch
 import wave
 
 from fmak import NOTES
-from modes import agreement, guitarset, labeled_files, local, relation, short, short_clips, summary, transpose
+from modes import (
+    agreement, guitarset, labeled_files, local, local_short, relation, shifted_inputs,
+    short, short_clips, summary, transpose,
+)
 from test_versions import wav
 
 
@@ -106,6 +109,39 @@ class ModeTests(unittest.TestCase):
         self.assertEqual(result["held_out_players"]["8s"]["major"]["n"], 1)
         self.assertEqual(result["development"]["3s"]["major"]["n"], 0)
 
+    def test_local_sweep_centers_every_duration_on_the_same_file(self):
+        def compare(items, _):
+            for label, clip in items:
+                seconds, _ = label
+                with wave.open(io.BytesIO(clip), "rb") as audio:
+                    start = (101 - seconds * 10) // 2
+                    self.assertEqual(audio.readframes(101), bytes(range(start, start + seconds * 10)))
+                yield label, ("A minor", "C major")
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "sample.wav"
+            manifest = root / "keys.tsv"
+            manifest.write_text("key\twav\nA minor\tsample.wav\n")
+            with wave.open(str(path), "wb") as audio:
+                audio.setparams((1, 1, 10, 0, "NONE", ""))
+                audio.writeframes(bytes(range(101)))
+            with patch("modes.compare", side_effect=compare):
+                result = local_short(manifest, True)
+            self.assertEqual(list(result), ["3s", "4s", "5s", "6s", "7s", "8s"])
+            for record in result.values():
+                self.assertEqual(record["minor"]["common"]["relative_to_exact"], 1)
+                self.assertEqual(record["minor"]["n"], 1)
+
+            with wave.open(str(path), "wb") as audio:
+                audio.setparams((1, 1, 10, 0, "NONE", ""))
+                audio.writeframes(bytes(range(79)))
+            with (
+                patch("modes.compare", side_effect=lambda items, _: list(items)),
+                self.assertRaisesRegex(ValueError, "too short"),
+            ):
+                local_short(manifest, False)
+
     def test_local_splits_use_frame_count_and_keep_the_boundary_in_the_long_group(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -121,6 +157,21 @@ class ModeTests(unittest.TestCase):
             self.assertEqual(result["under_8s"]["minor"]["current"]["unknown"], 1)
             self.assertEqual(result["at_least_8s"]["major"]["n"], 1)
             self.assertEqual(result["under_8s"]["major"]["n"], 0)
+
+    @patch("modes.annotated_key", return_value="A minor")
+    def test_transposed_clips_keep_original_offsets_and_frame_counts(self, _):
+        data = io.BytesIO()
+        with wave.open(data, "wb") as w:
+            w.setparams((1, 1, 10, 0, "NONE", ""))
+            w.writeframes(bytes(range(200)))
+        audio = Mock()
+        audio.read.return_value = data.getvalue()
+        clips = shifted_inputs(["piece"], audio, None, 2, clips=True)
+        for start, (ref, clip) in zip([20, 110], clips, strict=True):
+            self.assertEqual(ref, "B minor")
+            with wave.open(io.BytesIO(clip), "rb") as w:
+                self.assertEqual(w.getframerate(), 11)
+                self.assertEqual(w.readframes(200), bytes(range(start, start + 60)))
 
     def test_transposition_preserves_pcm_and_mode_across_octaves(self):
         with TemporaryDirectory() as tmp:

@@ -161,12 +161,23 @@ def transpose(data, ref, steps):
     return f"{tonic} {mode}", output.getvalue()
 
 
-def transposed(root, baseline):
+def shifted_inputs(names, audio, annotations, steps, clips):
+    for name in names:
+        ref = annotated_key(annotations, name)
+        data = audio.read(name + "_mic.wav")
+        if clips:
+            with wave.open(io.BytesIO(data), "rb") as source:
+                for clip in excerpt_pair(source, 6, (10, 55)):
+                    yield transpose(clip, ref, steps)
+        else:
+            yield transpose(data, ref, steps)
+
+
+def transposed(root, baseline, *, clips=False):
     results = {}
     with guitarset_source(root) as (names, audio, annotations):
         for steps in (-2, 2):
-            items = (transpose(audio.read(n + "_mic.wav"), annotated_key(annotations, n), steps)
-                     for n in names)
+            items = shifted_inputs(names, audio, annotations, steps, clips)
             rows = [(ref, *keys) for ref, keys in compare(items, baseline)]
             results[f"{steps:+d}"] = summary(rows, baseline)
     return results
@@ -232,10 +243,10 @@ def by_split(names, tracks, baseline):
 DURATIONS = (3, 4, 5, 6, 7, 8, 10)
 
 
-def short_clips(stream, seconds):
+def short_clips(stream, seconds, *, single=False):
     n = stream.getnframes()
     length = seconds * stream.getframerate()
-    count = 2 if seconds <= 6 else 1
+    count = 1 if single or seconds > 6 else 2
     if length <= 0 or n < count * length:
         raise ValueError("recording too short for duration sweep")
     margin = (n - count * length) // (2 * count)
@@ -259,8 +270,31 @@ def short(root, baseline):
     return by_split(names, tracks, baseline)
 
 
+def local_short(source, baseline):
+    """One centered excerpt per duration on a fixed set of labeled WAVs."""
+    durations = [s for s in DURATIONS if s <= 8]
+
+    def items():
+        for (_, ref), path in labeled_files(source):
+            with wave.open(str(path), "rb") as audio:
+                for seconds in durations:
+                    clip, = short_clips(audio, seconds, single=True)
+                    yield (seconds, ref), clip
+
+    groups = {s: [] for s in durations}
+    for (seconds, ref), keys in compare(items(), baseline):
+        groups[seconds].append((ref, *keys))
+    if not all(groups.values()):
+        raise ValueError("no labeled recordings")
+    return {f"{s}s": summary(rows, baseline) for s, rows in groups.items()}
+
+
 if __name__ == "__main__":
-    corpora = {"guitarset": guitarset, "short": short, "transposed": transposed, "local": local}
+    corpora = {
+        "guitarset": guitarset, "short": short, "transposed": transposed,
+        "short-transposed": lambda root, old: transposed(root, old, clips=True),
+        "local": local, "local-short": local_short,
+    }
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("corpus", choices=corpora)
     parser.add_argument("source", type=Path, help="GuitarSet directory or labeled WAV manifest")
