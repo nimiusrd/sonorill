@@ -90,6 +90,15 @@ looks similar when the instrument plays in another register. When both
 signals change very little, spectral balance carries more weight. The hop
 is 2,048 frames, so sample rate differences can affect this comparison.
 
+For short excerpts, `timbre` also compares the contrast between neighboring
+frequency bands (up to 12.5%) and how evenly the spectrum changes across
+frequency and time (up to 25%). Both comparisons fade in from 2 to 4
+seconds, reach full weight at 4–8 seconds and fade out by 16 seconds.
+They require a much longer reference. For a six-second excerpt, the
+extra weight is zero up to 48 seconds of reference audio and reaches
+full strength at 96 seconds. For longer excerpts these thresholds scale
+with the excerpt length. Swapping the inputs gives the same timbre score.
+
 For `rhythm`, start with 60% beat interval overlap and 40% pulse regularity
 and density. Measure intervals in sixths of each track's beat. If beats
 are missing, use regularity and density for the base score. When both tracks
@@ -106,10 +115,13 @@ six-second clip ignores contour order and a 20-second clip uses its full
 weight. To exclude a clip's source recording from the results, give both
 the same work ID.
 
-In Rust, `report.texture` contains two fixed-size measurements, `spectral_change`
-and `onset_correlation`. Each is `None` when unavailable and is then skipped
-in comparisons. If constructing `Report` with a struct literal, add
-`texture: Default::default()`. The CLI JSON fields are unchanged.
+In Rust, `report.texture` contains three fixed-size measurements,
+`spectral_change`, `spectral_edges` and `onset_correlation`. Each is `None`
+when unavailable. The extra timbre comparison requires both spectral
+measurements on both recordings. When constructing `Texture` with a struct
+literal, add `spectral_edges: None` or use `..Default::default()` to omit
+missing fields. A `Report` can still use `texture: Default::default()`.
+The CLI JSON fields are unchanged.
 
 Use either `--profile` or `--weights` once. Custom weights take integers
 from 0 to 65535 and require at least one positive weight. Omitted weights become zero. Missing BPM or chroma in either track
@@ -356,6 +368,14 @@ and `chroma_labels`. A key can still be wrong or `null`. Trimming, crossfading
 or adding samples changes the cycle. Use ordinary analysis for a song excerpt
 with a meaningful ending.
 
+The loop estimator uses separate major and minor profiles. It gives the
+tonic more weight and treats the seam as an arbitrary cut. For relative
+keys sharing a scale, such as C major and A minor, it also compares the
+lowest clear pitch across windows. When all seven degrees and several
+simultaneous notes are present, the bass under the supporting chords
+also helps. A flat seventh can favor minor when neither third is clear.
+These adjustments leave the reported chroma unchanged.
+
 In Rust, call `Tonality::from_loop(sample_rate, channels, &pcm)?` on interleaved
 `f32` samples. The input stays in place. `sonorill::loop_wav_key(reader)?` and
 the CLI buffer up to 8,388,608 decoded samples in total (32 MiB of PCM).
@@ -393,6 +413,10 @@ cargo tree --frozen -e all
 
 The dependency tree should contain only Sonorill. The test suite generates its
 own signals and WAV fixtures. Cargo forbids unsafe code in all targets.
+
+[Loop accuracy and search by excerpt position](evaluation/loop-accuracy.md)
+reports correct keys, abstentions, the weakest query positions and how
+often moving an excerpt changes a successful search into a miss or vice versa.
 
 [Loops, shifted excerpts and similar tracks](evaluation/loop-stability.md)
 compares key agreement with correctness, and reports both gains and losses
