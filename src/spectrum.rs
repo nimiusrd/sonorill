@@ -1,5 +1,5 @@
 use crate::texture::{SpectralChange, Texture};
-use crate::tonality::{ChromaAccumulator, Tonality};
+use crate::tonality::{ChromaAccumulator, PHASES, SHORT_SECONDS, Tonality, needs_short_pass};
 use std::f64::consts::{PI, TAU};
 
 /// Number of frames per transform. Bin spacing is sample_rate / FFT_SIZE Hz.
@@ -154,6 +154,63 @@ impl PitchWindow {
     }
 }
 
+// Insert evenly spaced pitch windows between the regular transforms for
+// the first few seconds only. Keep less than one hop of extra history.
+// Neither the reported spectrum nor the public chroma uses these windows.
+struct ShortPitch {
+    previous: Vec<f64>,
+    remaining: u64,
+    chroma: ChromaAccumulator,
+}
+
+impl ShortPitch {
+    const STEP: usize = HOP / PHASES;
+
+    fn new(channels: usize, rate: u32) -> Self {
+        Self {
+            previous: vec![0.0; (HOP - Self::STEP) * channels],
+            // Include the analyzer's left and right padding.
+            remaining: (u64::from(rate) * SHORT_SECONDS).div_ceil(HOP as u64) + 1,
+            chroma: ChromaAccumulator::default(),
+        }
+    }
+
+    fn between<T: Copy + Into<f64>>(
+        &mut self,
+        samples: &[T],
+        fft: &mut Fft,
+        window: &[f64],
+        power: &mut [f64],
+        bin_hz: f64,
+    ) {
+        let channels = self.previous.len() / (HOP - Self::STEP);
+        for phase in 0..PHASES - 1 {
+            let history = &self.previous[phase * Self::STEP * channels..];
+            if samples.is_empty() && history.iter().all(|&s| s == 0.0) {
+                break;
+            }
+            power.fill(0.0);
+            for ch in 0..channels {
+                let past = history.chunks_exact(channels).map(|frame| frame[ch]);
+                let current = samples.chunks_exact(channels).map(|frame| frame[ch].into());
+                let input = past.chain(current).chain(std::iter::repeat(0.0));
+                fft.add_power(window.iter().zip(input).map(|(w, x)| w * x), power);
+            }
+            self.chroma.add_window(power, bin_hz, true);
+        }
+        for (dst, src) in self.previous.iter_mut().zip(
+            samples
+                .iter()
+                .skip(Self::STEP * channels)
+                .copied()
+                .map(Into::into)
+                .chain(std::iter::repeat(0.0)),
+        ) {
+            *dst = src;
+        }
+    }
+}
+
 pub(crate) struct SpectralAnalyzer {
     channels: usize,
     rate: u32,
@@ -166,10 +223,11 @@ pub(crate) struct SpectralAnalyzer {
     pitch_window: Option<PitchWindow>,
     chroma: ChromaAccumulator,
     change: SpectralChange,
+    short: Option<Box<ShortPitch>>,
 }
 
 impl SpectralAnalyzer {
-    pub(crate) fn new(channels: usize, rate: u32) -> Self {
+    pub(crate) fn new(channels: usize, rate: u32, frames: Option<u64>) -> Self {
         Self {
             channels,
             rate,
@@ -185,6 +243,9 @@ impl SpectralAnalyzer {
             pitch_window: PitchWindow::new(rate, channels),
             chroma: ChromaAccumulator::default(),
             change: SpectralChange::new(rate),
+            short: frames
+                .is_none_or(|n| needs_short_pass(rate, n))
+                .then(|| Box::new(ShortPitch::new(channels, rate))),
         }
     }
 
@@ -198,6 +259,24 @@ impl SpectralAnalyzer {
     }
 
     fn analyze_window(&mut self) {
+        if let Some(short) = &mut self.short {
+            if short.remaining == 0 {
+                self.short = None;
+            } else {
+                short.remaining -= 1;
+            }
+        }
+        if self.pitch_window.is_none() {
+            if let Some(short) = &mut self.short {
+                short.between(
+                    &self.input,
+                    &mut self.fft,
+                    &self.window,
+                    &mut self.window_power,
+                    f64::from(self.rate) / FFT_SIZE as f64,
+                );
+            }
+        }
         self.window_power.fill(0.0);
         // Combine powers, so opposite-polarity stereo cannot cancel out.
         for ch in 0..self.channels {
@@ -218,25 +297,38 @@ impl SpectralAnalyzer {
                 self.analyze_pitch_window();
             }
         } else {
-            self.chroma
-                .add_window(&self.window_power, f64::from(self.rate) / FFT_SIZE as f64);
+            self.accumulate_pitch(f64::from(self.rate) / FFT_SIZE as f64);
         }
         self.input.copy_within(HOP * self.channels.., 0);
         self.filled = self.filled.saturating_sub(HOP);
     }
 
+    fn accumulate_pitch(&mut self, bin_hz: f64) {
+        self.chroma.add_window(&self.window_power, bin_hz, false);
+        if let Some(short) = &mut self.short {
+            short.chroma.add_window(&self.window_power, bin_hz, true);
+        }
+    }
+
     fn analyze_pitch_window(&mut self) {
         if let Some(pitch) = &mut self.pitch_window {
+            let bin_hz = f64::from(self.rate) / (FFT_SIZE * pitch.stride) as f64;
+            if let Some(short) = &mut self.short {
+                short.between(
+                    &pitch.samples,
+                    &mut self.fft,
+                    &self.window,
+                    &mut self.window_power,
+                    bin_hz,
+                );
+            }
             pitch.analyze(
                 &mut self.fft,
                 self.channels,
                 &self.window,
                 &mut self.window_power,
             );
-            self.chroma.add_window(
-                &self.window_power,
-                f64::from(self.rate) / (FFT_SIZE * pitch.stride) as f64,
-            );
+            self.accumulate_pitch(bin_hz);
         }
     }
 
@@ -261,7 +353,24 @@ impl SpectralAnalyzer {
         let total: f64 = self.power.iter().sum();
         // The decimated FFT covers the same duration with fewer samples.
         let stride = self.pitch_window.as_ref().map_or(1, |p| p.stride);
-        let tonality = self.chroma.finish(frames, self.rate, total / stride as f64);
+        let dense = self
+            .short
+            .filter(|_| needs_short_pass(self.rate, frames))
+            .map(|mut short| {
+                // Complete windows whose left edges still contain real samples.
+                let bin_hz = f64::from(self.rate) / (FFT_SIZE * stride) as f64;
+                short.between(
+                    &[] as &[f64],
+                    &mut self.fft,
+                    &self.window,
+                    &mut self.window_power,
+                    bin_hz,
+                );
+                short.chroma
+            });
+        let tonality = self
+            .chroma
+            .finish(frames, self.rate, total / stride as f64, dense);
         if total == 0.0 {
             return (result, tonality);
         }
@@ -303,6 +412,75 @@ mod tests {
                 assert!((bin.re - expected.re).abs() < 1e-10, "real n={n} k={k}");
                 assert!((bin.im - expected.im).abs() < 1e-10, "imag n={n} k={k}");
             }
+        }
+    }
+
+    #[test]
+    fn extra_pitch_windows_match_direct_zero_padding_at_both_boundaries() {
+        let rate = 8000;
+        for n in [HOP - 1, HOP, HOP * 3 + 123, rate as usize * 7] {
+            let frames: Vec<_> = (0..n)
+                .map(|i| {
+                    let t = i as f64 * TAU / f64::from(rate);
+                    [
+                        (220. * t).sin() as f32,
+                        ((261.63 * t).sin() + (329.63 * t).sin()) as f32,
+                    ]
+                })
+                .collect();
+            let mut stream = SpectralAnalyzer::new(2, rate, None);
+            for frame in &frames {
+                stream.push(frame);
+            }
+            let window = &stream.window;
+            let mut fft = Fft::new(FFT_SIZE);
+            let mut power = vec![0.0; FFT_SIZE / 2 + 1];
+            let resolution = f64::from(rate) / FFT_SIZE as f64;
+            let (mut ordinary, mut dense) =
+                (ChromaAccumulator::default(), ChromaAccumulator::default());
+            // Enumerate all windows touching a real sample directly, with
+            // no reuse of a preceding window or of the streaming overlap.
+            for end in (ShortPitch::STEP..n + FFT_SIZE).step_by(ShortPitch::STEP) {
+                power.fill(0.0);
+                for channel in 0..2 {
+                    let input = window.iter().enumerate().map(|(i, w)| {
+                        let sample = (i + end)
+                            .checked_sub(FFT_SIZE)
+                            .and_then(|j| frames.get(j))
+                            .map_or(0.0, |frame| f64::from(frame[channel]));
+                        sample * w
+                    });
+                    fft.add_power(input, &mut power);
+                }
+                dense.add_window(&power, resolution, true);
+                if end.is_multiple_of(HOP) {
+                    ordinary.add_window(&power, resolution, false);
+                }
+            }
+            let expected = ordinary.finish(n as u64, rate, 0.0, Some(dense));
+            let (_, actual) = stream.finish(n as u64, &mut Texture::default());
+            assert_eq!(actual, expected, "{n} frames");
+        }
+    }
+
+    #[test]
+    fn long_inputs_skip_the_extra_pass_or_discard_it_without_affecting_results() {
+        for rate in [8000, 44100] {
+            let n = u64::from(rate) * SHORT_SECONDS;
+            let mut known = SpectralAnalyzer::new(1, rate, Some(n));
+            let mut stream = SpectralAnalyzer::new(1, rate, None);
+            assert!(known.short.is_none());
+            assert!(stream.short.is_some());
+            for i in 0..n {
+                let t = i as f64 * TAU / f64::from(rate);
+                let sample = [(220. * t).sin() as f32
+                    + (261.63 * t).sin() as f32
+                    + (329.63 * t).sin() as f32];
+                known.push(&sample);
+                stream.push(&sample);
+            }
+            let reference = known.finish(n, &mut Texture::default());
+            assert_eq!(stream.finish(n, &mut Texture::default()), reference);
         }
     }
 }

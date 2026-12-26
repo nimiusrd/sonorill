@@ -110,12 +110,23 @@ pub struct Analyzer {
     levels: Levels,
 }
 
+fn validate_format(sample_rate: u32, channels: u16) -> Result<(), Error> {
+    if sample_rate == 0 || !(1..=32).contains(&channels) {
+        return Err(Error::InvalidFormat);
+    }
+    Ok(())
+}
+
 impl Analyzer {
     /// Create an analyzer for a positive sample rate and 1 to 32 channels.
     pub fn new(sample_rate: u32, channels: u16) -> Result<Self, Error> {
-        if sample_rate == 0 || !(1..=32).contains(&channels) {
-            return Err(Error::InvalidFormat);
-        }
+        Self::with_frames(sample_rate, channels, None)
+    }
+
+    // A WAV declares its length up front. Avoid the extra pitch transforms
+    // entirely when a short-excerpt estimate will never be used.
+    fn with_frames(sample_rate: u32, channels: u16, frames: Option<u64>) -> Result<Self, Error> {
+        validate_format(sample_rate, channels)?;
         Ok(Self {
             sample_rate,
             channels,
@@ -126,7 +137,7 @@ impl Analyzer {
             quiet_since: None,
             silence: Vec::new(),
             waveform: Waveform::new(),
-            spectrum: SpectralAnalyzer::new(usize::from(channels), sample_rate),
+            spectrum: SpectralAnalyzer::new(usize::from(channels), sample_rate, frames),
             rhythm: RhythmAnalyzer::new(sample_rate, channels),
             levels: Levels::new(sample_rate),
         })

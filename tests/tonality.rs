@@ -423,3 +423,27 @@ fn short_excerpts_distinguish_simultaneous_notes_from_the_same_notes_apart() {
         }
     }
 }
+
+#[test]
+fn the_quiet_third_of_a_short_chord_survives_different_excerpt_starts() {
+    // At the peak floor, the measured third can disappear if it is
+    // divided unevenly between adjacent FFT windows.
+    for rate in [8_000, 44_100] {
+        for (third, mode) in [(3, Mode::Minor), (4, Mode::Major)] {
+            let n = rate as usize * 4 / 5;
+            let mut cycle = tones(rate, &[57, 64].map(pitch), n);
+            for (x, y) in cycle.iter_mut().zip(tones(rate, &[pitch(57 + third)], n)) {
+                *x = 0.8 * (*x + y * 0.23 * 0.5);
+            }
+            let repeated = cycle.repeat(2);
+            for start in [0, 125, n / 3, 2 * n / 3, n / 2] {
+                let t = analyze(rate, &repeated[start..start + n]);
+                assert_eq!(
+                    t.key,
+                    Some(Key { tonic: "A", mode }),
+                    "{rate}/{start}: {t:?}"
+                );
+            }
+        }
+    }
+}

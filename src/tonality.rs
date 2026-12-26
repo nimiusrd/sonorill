@@ -142,6 +142,20 @@ impl KeyCheck {
 }
 
 const MIN_PEAK_SHARE: f64 = 0.01;
+pub(crate) const SHORT_SECONDS: u64 = 8;
+pub(crate) const PHASES: usize = 4;
+
+fn minimum_key_frames(rate: u32) -> u64 {
+    u64::from(rate).div_ceil(5)
+}
+
+pub(crate) fn needs_short_pass(rate: u32, frames: u64) -> bool {
+    (minimum_key_frames(rate)..SHORT_SECONDS * u64::from(rate)).contains(&frames)
+}
+
+fn short_weight(seconds: f64) -> f64 {
+    ((SHORT_SECONDS as f64 - seconds) / 2.0).clamp(0.0, 1.0)
+}
 
 #[derive(Default)]
 pub(crate) struct ChromaAccumulator {
@@ -154,7 +168,7 @@ pub(crate) struct ChromaAccumulator {
 }
 
 impl ChromaAccumulator {
-    pub(crate) fn add_window(&mut self, power: &[f64], bin_hz: f64) {
+    pub(crate) fn add_window(&mut self, power: &[f64], bin_hz: f64, dense: bool) {
         let total: f64 = power.iter().sum();
         if total == 0.0 {
             return;
@@ -163,12 +177,16 @@ impl ChromaAccumulator {
         // where the input starts or ends partway through a window.
         let strongest = power.iter().copied().fold(0.0, f64::max);
         let threshold = (total * MIN_PEAK_SHARE).max(strongest * 0.04);
-        // Keep at most 100 peaks per window, in ascending frequency order.
+        // A peak crossing the floor in a neighboring window should not
+        // disappear abruptly from the short-excerpt estimate. Keep the
+        // original hard floor for the reported chroma and long tracks.
+        let floor = if dense { threshold * 0.5 } else { threshold };
+        // At most 200 peaks (100 in the ordinary pass), by increasing frequency.
         self.peaks.clear();
         let mut folded = [0.0; 12];
         for (i, triple) in power.windows(3).enumerate() {
             let [left, center, right] = [triple[0], triple[1], triple[2]];
-            if center < threshold || center <= left || center < right {
+            if center < floor || center <= left || center < right {
                 continue;
             }
             let [l, c, r] = [left, center, right].map(f64::sqrt);
@@ -198,13 +216,18 @@ impl ChromaAccumulator {
             // Downweight uncertain assignments near semitone boundaries.
             let tuning = 1.0 - 4.0 * (midi - note).powi(2);
             let weight = if overtone { 0.02 } else { 1.0 };
-            folded[note as usize % 12] += energy / total * tuning * weight;
+            let support = if dense {
+                (center / threshold - 0.5).min(1.0)
+            } else {
+                1.0
+            };
+            folded[note as usize % 12] += energy / total * tuning * weight * support;
         }
         // Compress the overall level more than the balance within a chord.
         let level = total.sqrt().sqrt().sqrt();
-        // The hop is half an FFT, i.e. 0.5 / bin_hz seconds, even after
-        // decimation. Give the ending evidence a two-second half-life.
-        let decay = (-0.25 / bin_hz).exp2();
+        // Keep a two-second half-life even with extra windows between hops.
+        let phases = if dense { PHASES } else { 1 };
+        let decay = (-0.25 / (bin_hz * phases as f64)).exp2();
         for (i, energy) in folded.iter().enumerate() {
             let strength = level * energy.powf(0.75);
             self.weights[i] += strength;
@@ -221,7 +244,13 @@ impl ChromaAccumulator {
         self.partial.add(folded, level * level);
     }
 
-    pub(crate) fn finish(self, frames: u64, rate: u32, reference_power: f64) -> Tonality {
+    pub(crate) fn finish(
+        mut self,
+        frames: u64,
+        rate: u32,
+        reference_power: f64,
+        dense: Option<Self>,
+    ) -> Tonality {
         let total: f64 = self.weights.iter().sum();
         // Don't normalize a tiny amount of stop-band leakage to full scale.
         if total == 0.0 || self.peak_power < 0.001 * reference_power {
@@ -229,14 +258,48 @@ impl ChromaAccumulator {
         }
         let chroma = self.weights.map(|x| x / total);
         // Keep chroma for short clips, but require at least 200 ms for a key.
-        if frames < u64::from(rate).div_ceil(5) {
+        if frames < minimum_key_frames(rate) {
             return Tonality {
                 chroma,
                 ..Tonality::default()
             };
         }
         let seconds = frames as f64 / f64::from(rate);
+        let weight = short_weight(seconds);
+        if let Some(extra) = dense.filter(|_| weight > 0.0) {
+            self.blend(&extra, weight);
+            let sum = self.weights.iter().sum::<f64>();
+            if sum > 0.0 {
+                let evidence = self.weights.map(|x| x / sum);
+                return Tonality {
+                    chroma,
+                    ..Tonality::summarize(evidence, Some((&self, seconds)))
+                };
+            }
+        }
         Tonality::summarize(chroma, Some((&self, seconds)))
+    }
+
+    // The dense pass visits each phase once. Scale by the number of
+    // phases before cross-fading from six to eight seconds.
+    fn blend(&mut self, dense: &Self, weight: f64) {
+        let mix = |a: f64, b: f64| (1.0 - weight) * a + weight * (b / PHASES as f64);
+        for i in 0..12 {
+            self.weights[i] = mix(self.weights[i], dense.weights[i]);
+            self.roots[i] = mix(self.roots[i], dense.roots[i]);
+            self.ending[i] = mix(self.ending[i], dense.ending[i]);
+            self.partial.pairs[i] = mix(self.partial.pairs[i], dense.partial.pairs[i]);
+        }
+        for (a, b) in self
+            .partial
+            .cardinality
+            .iter_mut()
+            .zip(dense.partial.cardinality)
+        {
+            *a = mix(*a, b);
+        }
+        self.partial.amplitude = mix(self.partial.amplitude, dense.partial.amplitude);
+        self.partial.pitched = mix(self.partial.pitched, dense.partial.pitched);
     }
 
     fn relative_evidence(&self) -> [f64; 12] {
@@ -287,7 +350,7 @@ impl PartialChords {
     }
 
     fn refine(&self, major: &mut [f64; 12], minor: &mut [f64; 12], seconds: f64) {
-        if seconds >= 8.0 || self.amplitude == 0.0 {
+        if short_weight(seconds) == 0.0 || self.amplitude == 0.0 {
             return;
         }
         // Uniform voicings already give the profiles and cadence good
@@ -297,7 +360,7 @@ impl PartialChords {
         let total = self.cardinality.iter().sum::<f64>();
         let share = peak / total;
         let variable = (3.0 - 4.0 * share).clamp(0.0, 1.0);
-        let short = ((8.0 - seconds) / 2.0).min(1.0);
+        let short = short_weight(seconds);
         // Where peaks account for little power, missing chord tones
         // are weak counter-evidence. A smooth penalty reaches one at
         // half coverage and falls to 1/16 at three quarters.
@@ -317,7 +380,7 @@ impl PartialChords {
             // pairs dominate (25–50% of mass) or coverage is poor.
             let tonic = p(9);
             let restore = (8.0 * (tonic - 0.25)).max(missing).min(2.0);
-            let balance = contrast + 0.5 * (tonic - p(0)) - restore * tonic;
+            let balance = 1.25 * (contrast + 0.5 * (tonic - p(0)) - restore * tonic);
             let gap = (*score - minor[j]).abs();
             let change = short * variable * balance.clamp(-0.15, 0.15) / (1.0 + 3.0 * gap);
             *score += change;
@@ -359,7 +422,8 @@ fn estimate_key(
     // correlation, which would otherwise amplify tiny deviations.
     let (_, spread) = centered(chroma);
     let strongest = chroma.iter().copied().fold(0.0, f64::max);
-    let minimum = (strongest * 0.08).max(0.04);
+    let short = audio.map_or(0.0, |(_, seconds)| short_weight(seconds));
+    let minimum = (strongest * 0.08).max(0.04) * (1.0 - 0.25 * short);
     let prominent = chroma.iter().filter(|&&x| x >= minimum).count();
     if spread < 0.08 || prominent < 3 {
         return None;
@@ -367,7 +431,9 @@ fn estimate_key(
 
     let (roots, bonus) = if let Some((signal, _)) = audio {
         // Compress sustained bass and lead lines after counting simultaneous notes.
-        (signal.roots.map(|v| v.powf(0.4)), 0.0)
+        // A slightly larger exponent gives less influence to weak peaks
+        // in short clips, where a single stray note can affect the profile.
+        (signal.roots.map(|v| v.powf(0.4 + 0.1 * short)), 0.0)
     } else {
         // A pooled histogram has lost the co-occurrences and the ending.
         // Give the tonic more weight in broad distributions.
@@ -386,7 +452,8 @@ fn estimate_key(
             // Reduce the influence of the ending as the profiles separate.
             // Bound each adjustment so a single chord cannot dominate.
             let gap = (major[i] - minor[j]).abs();
-            let change = (0.25 * support / (1.0 + 10.0 * gap)).clamp(-0.05, 0.05);
+            let closing = 0.25 * (1.0 - 0.5 * short);
+            let change = (closing * support / (1.0 + 10.0 * gap)).clamp(-0.05, 0.05);
             major[i] += change;
             minor[j] -= change;
         }

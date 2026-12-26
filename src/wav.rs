@@ -1,6 +1,6 @@
 use std::io::{self, Read, Seek, SeekFrom};
 
-use crate::{Analyzer, Error, KeyCheck, Report};
+use crate::{Analyzer, Error, KeyCheck, Report, validate_format};
 
 /// Analyze the first data chunk of a little-endian RIFF/WAVE stream.
 /// The format chunk must precede the data. Supports 8/16/24/32-bit PCM
@@ -8,7 +8,9 @@ use crate::{Analyzer, Error, KeyCheck, Report};
 /// Reads sequentially, including from pipes. No seek or file-sized allocation.
 pub fn analyze_wav(mut reader: impl Read) -> Result<Report, Error> {
     let (fmt, size) = read_header(&mut reader)?;
-    let mut analyzer = Analyzer::new(fmt.rate, fmt.channels)?;
+    let width = u64::from(fmt.channels) * fmt.width as u64;
+    let frames = Some(u64::from(size) / width);
+    let mut analyzer = Analyzer::with_frames(fmt.rate, fmt.channels, frames)?;
     fmt.feed(reader, size, &mut analyzer)?;
     analyzer.finish()
 }
@@ -33,15 +35,15 @@ pub fn analyze_wav(mut reader: impl Read) -> Result<Report, Error> {
 /// ```
 pub fn check_wav_key(mut reader: impl Read + Seek, seconds: u32) -> Result<KeyCheck, Error> {
     let (fmt, size) = read_header(&mut reader)?;
+    let budget = u64::from(fmt.rate) * u64::from(seconds);
     let mut analyzers = [
-        Analyzer::new(fmt.rate, fmt.channels)?,
-        Analyzer::new(fmt.rate, fmt.channels)?,
+        Analyzer::with_frames(fmt.rate, fmt.channels, Some(budget))?,
+        Analyzer::with_frames(fmt.rate, fmt.channels, Some(budget))?,
     ];
     let width = u64::from(fmt.channels) * fmt.width as u64;
     if !u64::from(size).is_multiple_of(width) {
         return Err(Error::PartialFrame);
     }
-    let budget = u64::from(fmt.rate) * u64::from(seconds);
     let ranges =
         KeyCheck::ranges(u64::from(size) / width, budget).ok_or(Error::InvalidKeyBudget)?;
     let origin = reader.stream_position()?;
@@ -164,6 +166,7 @@ impl Format {
         {
             return Err(Error::Wav("inconsistent block alignment or byte rate"));
         }
+        validate_format(rate, channels)?;
         Ok(Self {
             channels,
             rate,
