@@ -265,6 +265,7 @@ impl ChromaAccumulator {
 struct PartialChords {
     pairs: [f64; 12],
     amplitude: f64,
+    pitched: f64,
     cardinality: [f64; 13],
 }
 
@@ -275,6 +276,7 @@ impl PartialChords {
         // Loudness changes alone should not imply a different chord size.
         let notes = folded.iter().filter(|&&p| p > MIN_PEAK_SHARE).count();
         self.cardinality[notes] += weight;
+        self.pitched += weight * folded.iter().sum::<f64>();
         for (i, pair) in self.pairs.iter_mut().enumerate() {
             // Geometric means require both notes of a minor third or a
             // perfect fifth, while tolerating different instrument levels.
@@ -292,18 +294,30 @@ impl PartialChords {
         // evidence. Fade out as one chord size accounts for 50–75% of
         // the weighted windows, and as the clip grows from 6 to 8 s.
         let peak = self.cardinality.iter().copied().fold(0.0, f64::max);
-        let share = peak / self.cardinality.iter().sum::<f64>();
+        let total = self.cardinality.iter().sum::<f64>();
+        let share = peak / total;
         let variable = (3.0 - 4.0 * share).clamp(0.0, 1.0);
         let short = ((8.0 - seconds) / 2.0).min(1.0);
+        // Where peaks account for little power, missing chord tones
+        // are weak counter-evidence. A smooth penalty reaches one at
+        // half coverage and falls to 1/16 at three quarters.
+        let coverage = (self.pitched / total).min(1.0);
+        let missing = (2.0 * (1.0 - coverage)).powi(4);
         // Shrink the effect of isolated pairs in mostly monophonic audio.
         let mass = self.pairs.iter().sum::<f64>() + 0.2 * self.amplitude;
         for (i, score) in major.iter_mut().enumerate() {
             let j = (i + 9) % 12;
             // For C major / A minor, contrast pairs starting on E and G
-            // with those on B, G# and D (notes of E7). Partly offset the
-            // tonic preference already present in the two profiles.
+            // with those on B, G# and D. B–D can also occur in G major,
+            // so give B less weight than the other notes of E7.
             let p = |n: usize| self.pairs[(i + n) % 12] / mass;
-            let balance = p(4) + p(7) - p(11) - p(8) - 1.5 * p(2) + 0.5 * (p(9) - p(0));
+            let contrast = p(4) + p(7) - 0.5 * p(11) - p(8) - 1.5 * p(2);
+            // Partly offset the tonic preference of the profiles. Both
+            // A–C and A–E support Am. Restore that support when these
+            // pairs dominate (25–50% of mass) or coverage is poor.
+            let tonic = p(9);
+            let restore = (8.0 * (tonic - 0.25)).max(missing).min(2.0);
+            let balance = contrast + 0.5 * (tonic - p(0)) - restore * tonic;
             let gap = (*score - minor[j]).abs();
             let change = short * variable * balance.clamp(-0.15, 0.15) / (1.0 + 3.0 * gap);
             *score += change;
@@ -442,6 +456,30 @@ mod tests {
         assert_eq!(refine(7.0), refine(6.0) / 2.0);
         assert_eq!(refine(8.0), 0.0);
         assert_eq!(refine(60.0), 0.0);
+    }
+
+    #[test]
+    fn sparse_pitch_evidence_preserves_minor_tonic_support() {
+        // Keep the relative strength of A–C fixed while varying what
+        // fraction of the frame power the pitch picker could explain.
+        let minor_adjustment = |coverage: f64, gain: f64| {
+            let mut partial = PartialChords::default();
+            for (notes, duration) in [(&[9, 0][..], 1.0), (&[5, 0][..], 2.0), (&[4][..], 3.0)] {
+                let mut folded = [0.0; 12];
+                for &n in notes {
+                    folded[n] = coverage / notes.len() as f64;
+                }
+                partial.add(folded, gain * duration);
+            }
+            let mut maj = [0.0; 12];
+            let mut min = [0.0; 12];
+            partial.refine(&mut maj, &mut min, 5.0);
+            min[9]
+        };
+        let sparse = minor_adjustment(0.5, 1.0);
+        assert!(sparse > 0.0);
+        assert!(sparse > minor_adjustment(1.0, 1.0));
+        assert_eq!(sparse, minor_adjustment(0.5, 0.125));
     }
 
     #[test]

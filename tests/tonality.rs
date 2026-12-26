@@ -368,6 +368,41 @@ fn ending_evidence_respects_clock_gain_channel_polarity_and_chunk_boundaries() {
     }
 }
 
+fn short_example(notes: &[&[u8]]) -> Tonality {
+    let rate = 11_025;
+    let mut analyzer = Analyzer::new(rate, 1).unwrap();
+    for chord in notes {
+        let hz: Vec<_> = chord.iter().copied().map(pitch).collect();
+        let mut clip = tones(rate, &hz, rate as usize * 3 / 4);
+        let frames = clip.len();
+        for (j, sample) in clip.iter_mut().enumerate() {
+            let t = j.min(frames - j) as f32 / rate as f32;
+            *sample *= (16.0 * t).min(1.0) * 0.3 * chord.len() as f32;
+        }
+        analyzer.process(&clip).unwrap();
+    }
+    analyzer.finish().unwrap().tonality
+}
+
+#[test]
+fn repeated_minor_tonic_pairs_outweigh_a_passing_pair_from_the_relative_major() {
+    // Both A–C and A–E support A minor despite a simultaneous E–G
+    // and a late G. Check the same balance in all twelve rotations.
+    for (i, &tonic) in PITCH_CLASSES.iter().enumerate() {
+        let a = 48 + i as u8;
+        let (c, e, g) = (a + 3, a + 7, a + 10);
+        let t = short_example(&[&[a, c], &[e, g], &[a, e], &[g], &[a, c], &[e]]);
+        assert_eq!(
+            t.key,
+            Some(Key {
+                tonic,
+                mode: Mode::Minor
+            }),
+            "{tonic} minor: {t:?}"
+        );
+    }
+}
+
 #[test]
 fn short_excerpts_distinguish_simultaneous_notes_from_the_same_notes_apart() {
     // The two fixtures use the same note counts, durations and ending.
@@ -383,19 +418,7 @@ fn short_excerpts_distinguish_simultaneous_notes_from_the_same_notes_apart() {
             (major, Mode::Major, tonic),
             (minor, Mode::Minor, PITCH_CLASSES[(i + 9) % 12]),
         ] {
-            let rate = 11_025;
-            let mut analyzer = Analyzer::new(rate, 1).unwrap();
-            for chord in notes {
-                let hz: Vec<_> = chord.iter().copied().map(pitch).collect();
-                let mut clip = tones(rate, &hz, rate as usize * 3 / 4);
-                let frames = clip.len();
-                for (j, sample) in clip.iter_mut().enumerate() {
-                    let t = j.min(frames - j) as f32 / rate as f32;
-                    *sample *= (16.0 * t).min(1.0) * 0.3 * chord.len() as f32;
-                }
-                analyzer.process(&clip).unwrap();
-            }
-            let t = analyzer.finish().unwrap().tonality;
+            let t = short_example(&notes);
             assert_eq!(t.key, Some(Key { tonic: root, mode }), "{t:?}");
         }
     }
