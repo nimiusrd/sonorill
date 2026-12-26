@@ -1,5 +1,6 @@
 //! Compare track summaries without retaining samples, waveforms or beat lists.
 
+use crate::texture::{BANDS, BINS};
 use crate::{BAND_EDGES_HZ, Metrics, PITCH_CLASSES, Report, SECTIONS, SILENCE_PEAK, Texture};
 use std::collections::BTreeMap;
 
@@ -12,9 +13,11 @@ const INTERVAL_BINS: usize = 4 * STEPS_PER_BEAT;
 pub struct TrackFeatures {
     duration: f64,
     metrics: Metrics,
-    texture: Texture,
-    // Cache the sorted bands and both normalizers once per recording.
-    ranked_change: [f64; crate::texture::BANDS],
+    change: Option<[f64; BANDS]>,
+    onset: Option<[f64; BINS]>,
+    // Cache transformations once per recording.
+    ranked_change: [f64; BANDS],
+    local: Option<LocalTimbre>,
     activity: f64,
     onset_strength: f64,
     bands: [f64; BAND_EDGES_HZ.len()],
@@ -40,8 +43,10 @@ impl Report {
             TrackFeatures {
                 duration: self.duration_seconds(),
                 metrics: self.metrics,
-                texture: self.texture,
+                change: self.texture.spectral_change,
+                onset: self.texture.onset_correlation,
                 ranked_change,
+                local: LocalTimbre::new(&self.texture),
                 activity,
                 onset_strength,
                 bands: self.spectrum.band_power,
@@ -182,7 +187,8 @@ impl Default for SimilarityWeights {
 pub struct Similarity {
     /// Weighted mean over the available components.
     pub score: f64,
-    /// Spectral changes, band overlap, brightness and bass.
+    /// Spectral changes, band overlap, brightness and bass. Includes
+    /// local spectral contrast for excerpts of much longer recordings.
     pub timbre: f64,
     /// Absolute pitch-class overlap, if both tracks have chroma.
     pub harmony: Option<f64>,
@@ -206,18 +212,84 @@ fn overlap<const N: usize>(a: &[f64; N], b: &[f64; N]) -> f64 {
     (1.0 - 0.5 * distance(a, b)).max(0.0)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BandProfile {
+    values: [f64; BANDS],
+    squared_norm: f64,
+}
+
+impl BandProfile {
+    fn new(values: [f64; BANDS]) -> Self {
+        let squared_norm = values.iter().map(|x| x * x).sum();
+        Self {
+            values,
+            squared_norm,
+        }
+    }
+
+    // Tanimoto distance for non-negative profiles. Squaring differences
+    // keeps small variations from dominating the existing timbre score
+    // when only some candidates are long enough for this comparison.
+    // Floor the combined energy to limit the effect of very quiet bands.
+    fn distance(&self, other: &Self, floor: f64) -> f64 {
+        let squared_distance = self
+            .values
+            .iter()
+            .zip(&other.values)
+            .map(|(x, y)| (x - y).powi(2))
+            .sum::<f64>();
+        let energy = self.squared_norm + other.squared_norm;
+        (2.0 * squared_distance / (energy.max(floor * floor) + squared_distance)).min(1.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LocalTimbre {
+    edges: BandProfile,
+    imbalance: BandProfile,
+}
+
+impl LocalTimbre {
+    fn new(texture: &Texture) -> Option<Self> {
+        let edge = texture.spectral_edges?;
+        let motion = texture.spectral_change?;
+        // A peak can cross a band boundary as the notes change. Smooth
+        // the contrast over a third-octave on either side, extending the
+        // endpoints so a flat profile stays flat.
+        let smoothed = std::array::from_fn(|i| {
+            0.25 * (edge[i.saturating_sub(1)] + 2.0 * edge[i] + edge[(i + 1).min(BANDS - 1)])
+        });
+        // Measure how unevenly the spectrum changes over time vs.
+        // across frequency. This ratio is less sensitive to a particular
+        // note dominating a band. Suppress nearly empty bands.
+        let imbalance = std::array::from_fn(|i| {
+            (motion[i] - smoothed[i]).abs() / (motion[i] + smoothed[i] + 0.005)
+        });
+        Some(Self {
+            edges: BandProfile::new(smoothed),
+            imbalance: BandProfile::new(imbalance),
+        })
+    }
+}
+
+// Full weight for one section of the longer recording, fading to zero
+// over the next. Return zero if both durations are zero.
+fn excerpt_weight(seconds: f64, longer: f64) -> f64 {
+    let span = SECTIONS as f64 * seconds;
+    if span < 2.0 * longer {
+        (2.0 - span / longer).min(1.0)
+    } else {
+        0.0
+    }
+}
+
 impl TrackFeatures {
-    /// Compare two tracks. Returns None if every weighted component is unavailable
-    /// or all weights are zero. Missing tempo or chroma never counts as agreement.
-    pub fn similarity(&self, other: &Self, weights: SimilarityWeights) -> Option<Similarity> {
+    fn timbre(&self, other: &Self, seconds: f64, longer: f64) -> f64 {
         let (a, b) = (&self.metrics, &other.metrics);
         let balance = 0.6 * overlap(&self.bands, &other.bands)
             + 0.25 * (1.0 - (a.brightness - b.brightness).abs())
             + 0.15 * (1.0 - (a.bass - b.bass).abs());
-        let timbre = match (
-            &self.texture.spectral_change,
-            &other.texture.spectral_change,
-        ) {
+        let timbre = match (&self.change, &other.change) {
             (Some(x), Some(y)) => {
                 // Compare where the spectrum moves and, more weakly, how
                 // concentrated that movement is regardless of register.
@@ -231,6 +303,32 @@ impl TrackFeatures {
             }
             _ => balance,
         };
+        // Use full strength from 4 to 8 seconds with linear fades.
+        // Require the longer track to provide context for at least
+        // the middle of that range, even when the clip is briefer.
+        let short = (seconds / 2.0 - 1.0)
+            .min(2.0 - seconds / 8.0)
+            .clamp(0.0, 1.0);
+        let weight = excerpt_weight(seconds.max(6.0), longer) * short;
+        if weight == 0.0 {
+            return timbre;
+        }
+        if let (Some(x), Some(y)) = (&self.local, &other.local) {
+            let edges = 1.0 - x.edges.distance(&y.edges, 0.01);
+            let imbalance = 1.0 - x.imbalance.distance(&y.imbalance, 1.0);
+            timbre + weight * (0.125 * (edges - timbre) + 0.25 * (imbalance - timbre))
+        } else {
+            timbre
+        }
+    }
+
+    /// Compare two tracks. Returns None if every weighted component is unavailable
+    /// or all weights are zero. Missing tempo or chroma never counts as agreement.
+    pub fn similarity(&self, other: &Self, weights: SimilarityWeights) -> Option<Similarity> {
+        let (a, b) = (&self.metrics, &other.metrics);
+        let shorter = self.duration.min(other.duration);
+        let longer = self.duration.max(other.duration);
+        let timbre = self.timbre(other, shorter, longer);
         let harmony = self
             .chroma
             .as_ref()
@@ -245,10 +343,7 @@ impl TrackFeatures {
             (Some(x), Some(y)) => 0.6 * overlap(x, y) + 0.4 * pulse,
             _ => pulse,
         };
-        let rhythm = match (
-            &self.texture.onset_correlation,
-            &other.texture.onset_correlation,
-        ) {
+        let rhythm = match (&self.onset, &other.onset) {
             (Some(x), Some(y)) => {
                 // Use absolute mass because centered correlations can be
                 // negative. Weak periodicity must not magnify a small change.
@@ -263,18 +358,10 @@ impl TrackFeatures {
         let energy = 1.0 - (a.energy - b.energy).abs();
         let contrast = (a.contrast - b.contrast).abs();
         let complexity = (a.complexity - b.complexity).abs();
-        // If one excerpt fits within a section of the other recording, its
-        // contour cannot be aligned. Fade in positional comparisons over
-        // the next section, with the same result in either direction.
-        let span = SECTIONS as f64 * self.duration.min(other.duration);
-        let longer = self.duration.max(other.duration);
+        // Short excerpts cannot establish the order of sections.
+        let excerpt = excerpt_weight(shorter, longer);
         let contour = distance(&a.level_contour, &b.level_contour) / SECTIONS as f64;
-        let shape = if span < 2.0 * longer {
-            let mix = (2.0 - span / longer).min(1.0);
-            contour + mix * (0.5 * (contrast + complexity) - contour)
-        } else {
-            contour
-        };
+        let shape = contour + excerpt * (0.5 * (contrast + complexity) - contour);
         let structure = 1.0
             - 0.6 * shape
             - 0.15 * (a.dynamics - b.dynamics).abs()

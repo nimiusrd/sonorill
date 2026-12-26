@@ -4,7 +4,7 @@
 use crate::FFT_SIZE;
 
 pub(crate) const BANDS: usize = 24;
-const BINS: usize = 12;
+pub(crate) const BINS: usize = 12;
 const STRIDE: usize = 3;
 const LAGS: usize = BINS * STRIDE;
 
@@ -17,6 +17,10 @@ pub struct Texture {
     /// 62.5 Hz, then third-octaves, with an open upper band. Each value is
     /// in 0..=1. None without two non-silent windows.
     pub spectral_change: Option<[f64; BANDS]>,
+    /// Mean absolute difference from the next lower band within each
+    /// non-silent window, using the same relative amplitudes and weighting.
+    /// The first band is compared to zero. None on silence.
+    pub spectral_edges: Option<[f64; BANDS]>,
     /// Centered autocorrelation of onset strength in −1..=1. Groups of
     /// three lags (about 10–30, 40–60, …, 340–360 ms). None without about
     /// one second of measurements, a suitable time base or enough variation.
@@ -28,6 +32,8 @@ pub(crate) struct SpectralChange {
     previous: Option<[f64; BANDS]>,
     change: [f64; BANDS],
     weight: f64,
+    edges: [f64; BANDS],
+    edge_weight: f64,
 }
 
 impl SpectralChange {
@@ -46,6 +52,8 @@ impl SpectralChange {
             previous: None,
             change: [0.0; BANDS],
             weight: 0.0,
+            edges: [0.0; BANDS],
+            edge_weight: 0.0,
         }
     }
 
@@ -63,13 +71,25 @@ impl SpectralChange {
         }
         let sum = amplitudes.iter().sum::<f64>();
         let current = amplitudes.map(|a| a / sum);
+        let weight = total.sqrt().sqrt();
+        // Measure contrast before averaging. Peaks that trade places in
+        // neighboring bands would disappear in the mean spectrum.
+        let mut lower = 0.0;
+        for (edge, &amplitude) in self.edges.iter_mut().zip(&current) {
+            *edge += weight * (amplitude - lower).abs();
+            lower = amplitude;
+        }
+        self.edge_weight += weight;
         if let Some(last) = self.previous.replace(current) {
-            let weight = total.sqrt().sqrt();
             for i in 0..BANDS {
                 self.change[i] += weight * (current[i] - last[i]).abs();
             }
             self.weight += weight;
         }
+    }
+
+    pub(crate) fn edges(&self) -> Option<[f64; BANDS]> {
+        (self.edge_weight > 0.0).then(|| self.edges.map(|x| x / self.edge_weight))
     }
 
     pub(crate) fn finish(self) -> Option<[f64; BANDS]> {
@@ -142,6 +162,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn adjacent_band_contrast_is_measured_before_time_averaging() {
+        let mut bins = [0.0; FFT_SIZE / 2 + 1];
+        let mut alternating = SpectralChange::new(4096);
+        alternating.push(&bins);
+        assert_eq!(alternating.edges(), None);
+        bins[62] = 1.0;
+        alternating.push(&bins);
+        assert_eq!(alternating.edges().unwrap()[..3], [1.0, 1.0, 0.0]);
+        bins[62] = 0.0;
+        bins[63] = 1.0;
+        alternating.push(&bins);
+        assert_eq!(alternating.edges().unwrap()[..3], [0.5, 1.0, 0.5]);
+
+        // Identical average amplitudes, but the two peaks now coincide.
+        bins[62] = 1.0;
+        let mut steady = SpectralChange::new(4096);
+        steady.push(&bins);
+        assert_eq!(steady.edges().unwrap()[..3], [0.5, 0.0, 0.5]);
+        assert_eq!(steady.finish(), None);
+    }
+
+    #[test]
     fn changes_use_real_band_edges_and_ignore_gain_and_empty_windows() {
         let mut signal = SpectralChange::new(4096);
         let mut bins = [0.0; FFT_SIZE / 2 + 1];
@@ -153,6 +195,8 @@ mod tests {
         signal.push(&bins);
         bins[63] = 1.0;
         signal.push(&bins);
+        // The three non-silent windows have weights 1, 2 and 1.
+        assert_eq!(signal.edges().unwrap()[..3], [0.25, 1.0, 0.75]);
         let change = signal.finish().unwrap();
         assert_eq!(change[..2], [2.0 / 3.0; 2]);
         assert_eq!(change[2..], [0.0; BANDS - 2]);

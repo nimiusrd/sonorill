@@ -125,13 +125,18 @@ fn level_contour_preserves_order_and_weights_partial_blocks_by_duration() {
 #[test]
 fn gain_and_stream_chunking_preserve_comparisons() {
     let samples = pulse(220.0, 120);
-    let original = features(&samples);
+    let mono = analyze(&samples);
+    let original = mono.features().unwrap();
     let stereo: Vec<_> = samples.iter().flat_map(|s| [s * 0.25, -s * 0.25]).collect();
     let mut analyzer = Analyzer::new(8000, 2).unwrap();
     for chunk in stereo.chunks(133) {
         analyzer.process(chunk).unwrap();
     }
-    let other = analyzer.finish().unwrap().features().unwrap();
+    let stereo = analyzer.finish().unwrap();
+    let edges = mono.texture.spectral_edges.unwrap();
+    let scaled = stereo.texture.spectral_edges.unwrap();
+    assert!(edges.iter().zip(scaled).all(|(x, y)| (x - y).abs() < 1e-12));
+    let other = stereo.features().unwrap();
     let weights = SimilarityWeights::default();
     let comparison = original.similarity(&other, weights).unwrap();
     assert_eq!(Some(comparison), other.similarity(&original, weights));
@@ -330,6 +335,122 @@ fn attack_timing_counts_even_without_beats_and_missing_measurements_are_neutral(
 }
 
 #[test]
+fn excerpt_timbre_fades_by_relative_and_absolute_duration_in_both_directions() {
+    let mut report = analyze(&tone(220.0));
+    let mut descriptor = |seconds: f64, band: Option<usize>, moving: bool| {
+        report.frames = (seconds * 8000.0) as u64;
+        report.texture.spectral_edges = band.map(|i| {
+            let mut edges = [0.0; 24];
+            edges[i] = 0.5;
+            edges
+        });
+        report.texture.spectral_change = moving.then_some([0.02; 24]);
+        report.features().unwrap()
+    };
+    let compare = |a: TrackFeatures, b: TrackFeatures| {
+        let weights = SimilarityWeights {
+            timbre: 1,
+            ..SimilarityWeights::ZERO
+        };
+        let sim = a.similarity(&b, weights).unwrap();
+        assert_eq!(sim, b.similarity(&a, weights).unwrap());
+        assert_eq!(sim.score, sim.timbre);
+        sim.score
+    };
+    let full = descriptor(96.0, Some(10), true);
+    let mut short = |s| descriptor(s, Some(3), true);
+    let mut score = |s| compare(full, short(s));
+    let strongest = score(5.0);
+    assert!((0.5..1.0).contains(&strongest));
+    assert_eq!(score(1.0), 1.0);
+    assert_eq!(score(2.0), 1.0);
+    assert!((score(3.0) - (1.0 + strongest) / 2.0).abs() < 1e-12);
+    assert_eq!(score(4.0), strongest);
+    assert_eq!(score(6.0), strongest);
+    assert!((score(8.0) - (1.0 + 2.0 * strongest) / 3.0).abs() < 1e-12);
+    assert_eq!(score(12.0), 1.0);
+    assert_eq!(score(96.0), 1.0);
+
+    let clip = descriptor(4.0, Some(3), true);
+    assert_eq!(compare(clip, descriptor(48.0, Some(10), true)), 1.0);
+    let mid = compare(clip, descriptor(64.0, Some(10), true));
+    assert!((mid - (1.0 + strongest) / 2.0).abs() < 1e-12);
+
+    let long = descriptor(480.0, Some(10), true);
+    assert_eq!(compare(long, descriptor(8.0, Some(3), true)), strongest);
+    let half = compare(long, descriptor(12.0, Some(3), true));
+    assert!((half - (1.0 + strongest) / 2.0).abs() < 1e-12);
+    assert_eq!(compare(long, descriptor(16.0, Some(3), true)), 1.0);
+    assert_eq!(compare(long, descriptor(4.0, Some(10), true)), 1.0);
+    assert_eq!(compare(long, descriptor(4.0, None, true)), 1.0);
+    assert_eq!(compare(long, descriptor(4.0, Some(3), false)), 1.0);
+}
+
+fn uniform_texture(seconds: u64, motion: f64, contrast: f64) -> TrackFeatures {
+    let mut report = analyze(&[0.5]);
+    report.frames = seconds * u64::from(report.sample_rate);
+    report.texture.spectral_change = Some([motion; 24]);
+    report.texture.spectral_edges = Some([contrast; 24]);
+    report.features().unwrap()
+}
+
+#[test]
+fn excerpts_with_different_motion_levels_prefer_the_same_spectral_pattern() {
+    // The distractor matches the amount of motion more closely. Only
+    // the other candidate has comparable changes in time and frequency.
+    let matched = uniform_texture(180, 0.030, 0.030);
+    let distractor = uniform_texture(180, 0.020, 0.050);
+    for level in [0.017, 0.023] {
+        let tracks = BTreeMap::from([
+            (0, uniform_texture(6, level, level)),
+            (1, distractor),
+            (2, matched),
+        ]);
+        for weights in [SimilarityWeights::SOUND, SimilarityWeights::BALANCED] {
+            let hits = find_similar(&tracks, &0, 2, weights);
+            assert_eq!(*hits[0].id, 2);
+            assert!(hits[0].similarity.timbre > hits[1].similarity.timbre);
+        }
+    }
+}
+
+#[test]
+fn a_shorter_candidate_does_not_win_just_by_skipping_local_comparisons() {
+    let query = uniform_texture(6, 0.02, 0.03);
+    let reference = uniform_texture(180, 0.02, 0.04);
+    let similarity = |track| {
+        query
+            .similarity(&track, SimilarityWeights::SOUND)
+            .unwrap()
+            .timbre
+    };
+    // The reference has matching motion and a modest change in band
+    // contrast. A worse match must stay behind it throughout the fade.
+    for seconds in [30, 48, 64, 96, 180] {
+        let distractor = uniform_texture(seconds, 0.025, 0.055);
+        assert!(similarity(reference) > similarity(distractor), "{seconds}");
+    }
+}
+
+#[test]
+fn local_spectral_contrast_tolerates_small_pitch_shifts_and_quiet_bands() {
+    let mut report = analyze(&tone(220.0));
+    let mut at = |seconds, band: usize, amount| {
+        report.frames = seconds * 8000_u64;
+        let mut edges = [0.0; 24];
+        edges[band] = amount;
+        report.texture.spectral_edges = Some(edges);
+        report.texture.spectral_change = Some([0.0; 24]);
+        report.features().unwrap()
+    };
+    let compare = |a: TrackFeatures, b| a.similarity(&b, SimilarityWeights::SOUND).unwrap().timbre;
+    let seed = at(6, 8, 0.25);
+    assert!(compare(seed, at(144, 9, 0.25)) > compare(seed, at(144, 13, 0.25)));
+    assert!(compare(at(6, 0, 1e-10), at(144, 23, 1e-10)) > 0.999999);
+    assert_eq!(compare(at(6, 0, 0.0), at(144, 23, 0.0)), 1.0);
+}
+
+#[test]
 fn texture_retains_only_finite_bounded_values_at_extreme_rates_and_levels() {
     for rate in [1, 8_000, 44_100, 96_000, u32::MAX] {
         let mut stream = Analyzer::new(rate, 1).unwrap();
@@ -339,6 +460,12 @@ fn texture_retains_only_finite_bounded_values_at_extreme_rates_and_levels() {
         let t = stream.finish().unwrap().texture;
         let bands = t.spectral_change.unwrap();
         assert!(bands.iter().all(|x| (0.0..=1.0).contains(x)));
+        assert!(
+            t.spectral_edges
+                .unwrap()
+                .iter()
+                .all(|x| (0.0..=1.0).contains(x))
+        );
         if let Some(c) = t.onset_correlation {
             assert!(c.iter().all(|x| (-1.0..=1.0).contains(x)));
         }

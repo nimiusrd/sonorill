@@ -360,6 +360,7 @@ impl SpectralAnalyzer {
         {
             self.analyze_pitch_window();
         }
+        texture.spectral_edges = self.change.edges();
         texture.spectral_change = self.change.finish();
         let mut result = Spectrum {
             dominant_hz: None,
