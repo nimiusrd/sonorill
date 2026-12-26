@@ -240,3 +240,43 @@ fn combining_incomplete_excerpts_can_resolve_a_key_but_ties_stay_unknown() {
         }
     }
 }
+
+#[test]
+fn a_quiet_unrelated_chord_at_either_end_does_not_change_the_key() {
+    let rate = 11_025;
+    for (third, mode) in [(4, Mode::Major), (3, Mode::Minor)] {
+        let root = 55;
+        let chord = tones(rate, &[root, root + third, root + 7].map(pitch), 11_025);
+        let mut quiet = tones(rate, &[48, 52, 55].map(pitch), 33_075);
+        for x in &mut quiet {
+            *x /= 64.0;
+        }
+        for parts in [[&chord, &quiet], [&quiet, &chord]] {
+            let samples: Vec<_> = parts.into_iter().flatten().copied().collect();
+            let t = analyze(rate, &samples);
+            assert_eq!(t.key, Some(Key { tonic: "G", mode }), "{t:?}");
+        }
+    }
+}
+
+#[test]
+fn rotating_dense_chroma_transposes_the_key_without_changing_confidence() {
+    for (mode, mut bins) in [
+        (
+            Mode::Major,
+            [9., 2., 5., 2., 6., 5., 2., 7., 2., 5., 2., 4.],
+        ),
+        (
+            Mode::Minor,
+            [9., 2., 5., 6., 2., 5., 2., 7., 4., 2., 4., 3.],
+        ),
+    ] {
+        let confidence = Tonality::from_chroma(bins).unwrap().confidence;
+        for tonic in PITCH_CLASSES {
+            let result = Tonality::from_chroma(bins).unwrap();
+            assert_eq!(result.key, Some(Key { tonic, mode }));
+            assert!((result.confidence - confidence).abs() < 1e-12);
+            bins.rotate_right(1);
+        }
+    }
+}

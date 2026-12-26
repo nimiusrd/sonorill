@@ -28,11 +28,13 @@ HELD_OUT_SHEETS = {
 }
 
 
-def analyze(items):
+def analyze(items, *, executable=None):
     """Stream (label, WAV path or bytes) pairs. Labels stay on this side of the pipe."""
     labels, reports = [], []
     order = defaultdict(list)
     command = ["cargo", "run", "--release", "--frozen", "--quiet", "--example", "evaluate"]
+    if executable is not None:
+        command = [str(executable.resolve())]
     with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
         with closing(child.stdin):

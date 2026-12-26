@@ -52,7 +52,8 @@ impl Tonality {
     /// Normalize a distribution in [PITCH_CLASSES] order and estimate a key.
     ///
     /// Use this to pool chroma from disjoint excerpts. The caller chooses
-    /// how much each excerpt contributes. With PCM, prefer [crate::Analyzer],
+    /// how much each excerpt contributes. This scores the supplied balance
+    /// directly, without additional compression. With PCM, prefer [crate::Analyzer],
     /// which can also use co-occurring notes and the level of each window.
     ///
     /// A negative or non-finite bin returns `None`. A valid distribution can
@@ -75,11 +76,16 @@ impl Tonality {
         let scaled = bins.map(|x| x / maximum);
         let sum = scaled.iter().sum::<f64>();
         let chroma = scaled.map(|x| x / sum);
-        Some(Self::summarize(chroma, &chroma))
+        // A pooled histogram has lost the simultaneous thirds and fifths
+        // that support chord roots in the audio path. As the effective
+        // number of classes grows beyond six, put more weight on the tonic.
+        let diversity = 1.0 / chroma.iter().map(|v| v * v).sum::<f64>();
+        let tonic_bonus = 0.25 * (diversity - 6.0).max(0.0);
+        Some(Self::summarize(chroma, &chroma, tonic_bonus))
     }
 
-    fn summarize(chroma: [f64; 12], roots: &[f64; 12]) -> Self {
-        let estimate = estimate_key(&chroma, roots);
+    fn summarize(chroma: [f64; 12], roots: &[f64; 12], tonic_bonus: f64) -> Self {
+        let estimate = estimate_key(&chroma, roots, tonic_bonus);
         Self {
             chroma,
             key: estimate.map(|(key, _)| key),
@@ -152,7 +158,9 @@ impl ChromaAccumulator {
             // chord root in key estimation, without changing reported chroma.
             let third = folded[(i + 3) % 12] + folded[(i + 4) % 12];
             let fifth = folded[(i + 7) % 12];
-            self.roots[i] += strength * (1.0 + (fifth + 0.6 * third).sqrt().sqrt());
+            // Favor clearly sounded chords over quiet tails. After
+            // accumulation we compress the per-class totals separately.
+            self.roots[i] += strength * level * (1.0 + (fifth + 0.6 * third).sqrt().sqrt());
         }
     }
 
@@ -170,14 +178,16 @@ impl ChromaAccumulator {
                 ..Tonality::default()
             };
         }
-        Tonality::summarize(chroma, &self.roots)
+        // Compress persistent bass notes and loud lead lines so the weaker
+        // scale degrees can still distinguish neighboring keys.
+        Tonality::summarize(chroma, &self.roots.map(|x| x.powf(0.4)), 0.0)
     }
 }
 
 // Diatonic templates indexed by semitones from the tonic. Emphasize
 // the tonic triad and admit both the natural and raised minor seventh.
-const MAJOR: [f64; 12] = [4.0, 0.0, 2.0, 0.0, 3.0, 2.0, 0.0, 3.0, 0.0, 2.0, 0.0, 1.5];
-const MINOR: [f64; 12] = [4.0, 0.0, 2.0, 3.0, 0.0, 2.0, 0.0, 3.0, 2.0, 0.0, 1.5, 1.0];
+const MAJOR: [f64; 12] = [3.75, 0.0, 2.0, 0.0, 3.0, 2.0, 0.0, 3.5, 0.0, 2.0, 0.0, 2.0];
+const MINOR: [f64; 12] = [3.75, 0.0, 2.0, 3.0, 0.0, 2.0, 0.0, 3.5, 2.0, 0.0, 1.5, 1.0];
 
 fn centered(values: &[f64; 12]) -> ([f64; 12], f64) {
     let mean = values.iter().sum::<f64>() / 12.0;
@@ -186,25 +196,26 @@ fn centered(values: &[f64; 12]) -> ([f64; 12], f64) {
     (deviations, norm)
 }
 
-fn estimate_key(chroma: &[f64; 12], roots: &[f64; 12]) -> Option<(Key, f64)> {
+fn estimate_key(chroma: &[f64; 12], roots: &[f64; 12], tonic_bonus: f64) -> Option<(Key, f64)> {
     // Reject isolated notes, dyads and near-uniform distributions before
     // correlation, which would otherwise amplify tiny deviations.
     let (_, spread) = centered(chroma);
     let strongest = chroma.iter().copied().fold(0.0, f64::max);
-    let minimum = (strongest * 0.10).max(0.05);
+    let minimum = (strongest * 0.08).max(0.04);
     let prominent = chroma.iter().filter(|&&x| x >= minimum).count();
     if spread < 0.08 || prominent < 3 {
         return None;
     }
 
-    let (values, norm) = centered(&roots.map(f64::sqrt));
+    let (values, norm) = centered(roots);
     if norm == 0.0 {
         return None;
     }
     let mut winner = None;
     let mut best = -1.0;
     let mut second = -1.0;
-    for (mode, profile, third) in [(Mode::Major, MAJOR, 4), (Mode::Minor, MINOR, 3)] {
+    for (mode, mut profile, third) in [(Mode::Major, MAJOR, 4), (Mode::Minor, MINOR, 3)] {
+        profile[0] += tonic_bonus;
         let (template, length) = centered(&profile);
         for (root, tonic) in PITCH_CLASSES.iter().enumerate() {
             // Three prominent notes must support a complete tonic triad.
@@ -232,7 +243,7 @@ fn estimate_key(chroma: &[f64; 12], roots: &[f64; 12]) -> Option<(Key, f64)> {
         }
     }
     let margin = best - second;
-    if best < 0.5 || margin < 0.015 {
+    if best < 0.5 || margin < 0.01 {
         return None;
     }
     // Discount close calls until the top two fits differ by 0.2.
