@@ -7,7 +7,9 @@ import wave
 import zipfile
 
 from different import Entry
-from positions import changes, evaluate, groups, guitar_inputs, rankings, report, summarize
+from positions import (
+    changes, evaluate, groups, guitar_inputs, label_sensitivity, rankings, report, summarize,
+)
 
 
 def measure(*args, **kwargs):
@@ -67,6 +69,35 @@ class PositionTests(unittest.TestCase):
                               ({3}, [[5], [2], [2], [2], [2]])])
         self.assertEqual((constant["distinct_firsts"], constant["most_frequent_first"]), (1, 8))
         self.assertEqual(constant["top1"]["sd"], 0)
+
+    def test_label_sensitivity_keeps_galleries_fixed_and_omits_whole_query_groups(self):
+        entries = [Entry(i, name, 0) for i, name in enumerate(["first", "first", "second"])]
+        old = [({0, 1}, [[], [0], [1], [], []]), ({1}, [[], [1], [1], [], []]),
+               ({2}, [[2], [], [], [], []])]
+        new = [({0, 1}, [[], [0], [1], [2, 0], [2, 1]]), ({1}, [[], [1], [1], [1], [1]]),
+               ({2}, [[2], [], [], [], []])]
+        # Two successful queries and one miss yield 50% with equal label weights.
+        score = label_sensitivity(old, new, entries, 5)
+        self.assertEqual(score["labels"], 2)
+        self.assertEqual(score["label_mean_previous"], {"mean": 25, "sd": 25, "min": 0})
+        self.assertEqual(score["label_mean_current"], {"mean": 50, "sd": 0, "min": 50})
+        self.assertEqual(score["omit_mean"], {"min": 0, "max": 50, "improved": 1})
+        self.assertEqual(score["omit_sd"], {"min": -50, "max": 0, "improved": 1})
+        self.assertEqual(score["omit_min"], {"min": 0, "max": 100, "improved": 1})
+        top = label_sensitivity(old, new, entries, 1)
+        self.assertEqual(top["label_mean_current"]["mean"], 37.5)
+        single = label_sensitivity(old[:2], new[:2], entries, 5)
+        self.assertEqual(single["labels"], 1)
+        self.assertEqual(single["label_mean_current"]["mean"], 100)
+        self.assertNotIn("omit_mean", single)
+
+    def test_uniform_gain_preserves_spread_when_thirds_round_differently(self):
+        entries = [Entry(i, i, 0) for i in range(2)]
+        miss = ({0}, [[], [], [], [], []])
+        hit = ({0}, [[], [0], [0], [0], [0]])
+        shared = [hit, ({0}, [[], [0], [], [0], []]), ({1}, [[], [], [], [], []])]
+        result = label_sensitivity([miss, *shared], [hit, *shared], entries, 5)
+        self.assertEqual(result["omit_sd"], {"min": 0, "max": 0, "improved": 0})
 
     def test_reject_empty_incomplete_or_unaligned_trials(self):
         row = ({0}, [[]] * 5)
@@ -197,6 +228,9 @@ class PositionTests(unittest.TestCase):
         score = result["all"]["sound"]["ordinary"]
         self.assertEqual(score["previous"]["hit5"]["total"], 0)
         self.assertEqual(score["changes"]["hit5"]["gained"], 24)
+        by_label = score["label_sensitivity"]["hit5"]
+        self.assertEqual(by_label["labels"], 3)
+        self.assertEqual(by_label["omit_mean"]["improved"], 3)
 
     def test_guitarset_uses_another_player_and_excludes_both_tempo_variants(self):
         entries = [Entry(i, i // 2, (player, role, version))

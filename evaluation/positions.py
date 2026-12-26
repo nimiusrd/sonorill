@@ -5,7 +5,7 @@ from collections import Counter, defaultdict
 from itertools import combinations
 import json
 from pathlib import Path
-from statistics import pstdev
+from statistics import mean, pstdev
 import wave
 
 from benchmark import guitarset_source
@@ -139,7 +139,48 @@ def changes(before, after, cutoff):
     return {"gained": gained, "lost": lost, "more_successes": more, "fewer_successes": fewer}
 
 
-def report(current, previous=None):
+def label_sensitivity(before, after, entries, cutoff):
+    """Compare percentage rates with equal label weights or one label of queries omitted."""
+    def rates(positions, denominator=1):
+        # Compute spread in counts first. Rounding each position to a rate can
+        # make a uniform gain across positions look like a change in spread.
+        return {"mean": 100 * mean(positions) / denominator,
+                "sd": 100 * pstdev(positions) / denominator,
+                "min": 100 * min(positions) / denominator}
+
+    def scores(rows):
+        grouped = defaultdict(list)
+        for targets, (_, *clips) in rows:
+            # Every relevant candidate has the same label as the query.
+            label, = {entries[i].label for i in targets}
+            grouped[label].append([bool(targets.intersection(order[:cutoff])) for order in clips])
+
+        counts = {label: [sum(col) for col in zip(*block, strict=True)]
+                  for label, block in grouped.items()}
+        macro = [[count / len(grouped[label]) for count in row] for label, row in counts.items()]
+        equal = rates([mean(col) for col in zip(*macro, strict=True)])
+        total = [sum(col) for col in zip(*counts.values(), strict=True)]
+        omitted = {}
+        if len(grouped) > 1:
+            for label, removed in counts.items():
+                remaining = len(rows) - len(grouped[label])
+                omitted[label] = rates([n - x for n, x in zip(total, removed, strict=True)], remaining)
+        return len(grouped), equal, omitted
+
+    _, old, previous = scores(before)
+    labels, new, current = scores(after)
+    result = {"labels": labels, "label_mean_previous": old, "label_mean_current": new}
+    if current:
+        for metric in ("mean", "sd", "min"):
+            changes = [current[k][metric] - previous[k][metric] for k in current]
+            result["omit_" + metric] = {
+                "min": min(changes), "max": max(changes),
+                "improved": sum(x < 0 if metric == "sd" else x > 0 for x in changes),
+            }
+    return result
+
+
+def report(current, previous=None, *, entries=None):
     result = {}
     for group, data in current.items():
         result[group] = {}
@@ -149,6 +190,11 @@ def report(current, previous=None):
                 old = previous[group][profile, selection]
                 score["previous"] = summarize(old)
                 score["changes"] = {"top1": changes(old, rows, 1), "hit5": changes(old, rows, CUTOFF)}
+                if entries is not None:
+                    score["label_sensitivity"] = {
+                        name: label_sensitivity(old, rows, entries, cutoff)
+                        for name, cutoff in (("top1", 1), ("hit5", CUTOFF))
+                    }
             result[group].setdefault(profile, {})[selection] = score
     return result
 
@@ -179,7 +225,7 @@ def evaluate(source, *, seconds=None, starts=(20, 28, 65, 73), splits=False, exe
                             guitarset=guitarset, cross_role=cross_role)
 
         previous = with_ranker(items(), collect, baseline) if baseline else None
-        return report(with_ranker(items(), collect, executable), previous)
+        return report(with_ranker(items(), collect, executable), previous, entries=originals)
 
     if guitarset:
         with guitarset_source(source) as (names, audio, _):
