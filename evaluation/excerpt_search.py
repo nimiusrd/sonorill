@@ -9,22 +9,30 @@ from benchmark import analyze, clip_bytes
 from different import CUTOFF, PROFILES, local_entries, score
 
 
-def inputs(files, seconds, starts):
-    """Full references first, followed by two excerpts at each percentage."""
+def offsets(seconds, starts):
     if seconds <= 0 or not starts or any(not 0 <= x < 100 for x in starts):
         raise ValueError("need positive seconds and starts between 0 and 99 percent")
     if len(set(starts)) != len(starts):
         raise ValueError("duplicate start percentage")
+    return [(p, shift) for p in starts for shift in (0, 1)]
+
+
+def excerpt(source, seconds, percent, shift):
+    rate, frames = source.getframerate(), source.getnframes()
+    start = frames * percent // 100 + shift * rate
+    if start + seconds * rate > frames:
+        raise ValueError("every shifted excerpt must fit")
+    return clip_bytes(source, start, seconds * rate)
+
+
+def inputs(files, seconds, starts):
+    """Full references first, followed by two excerpts at each percentage."""
+    positions = offsets(seconds, starts)
     yield from files
-    for percent in starts:
-        for shift in (0, 1):
-            for entry, path in files:
-                with wave.open(str(path), "rb") as source:
-                    rate, frames = source.getframerate(), source.getnframes()
-                    start = frames * percent // 100 + shift * rate
-                    if start + seconds * rate > frames:
-                        raise ValueError("every shifted excerpt must fit")
-                    yield entry, clip_bytes(source, start, seconds * rate)
+    for percent, shift in positions:
+        for entry, path in files:
+            with wave.open(str(path), "rb") as source:
+                yield entry, excerpt(source, seconds, percent, shift)
 
 
 def project(entries, rankings, offset):

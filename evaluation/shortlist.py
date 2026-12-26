@@ -31,19 +31,25 @@ def trials(entries, *, originals=None, accept=None):
                 yield i, candidates, relevant
 
 
+def checked(result, pool):
+    """Check IDs and the first-place invariant before computing any metric."""
+    eligible = set(pool)
+    for name in ("default", "sound", "style"):
+        ordinary, diverse = result[name]
+        if len(ordinary) != len(diverse) or ordinary[:1] != diverse[:1]:
+            raise ValueError("diversification changed the first result or list length")
+        for hits in (ordinary, diverse):
+            if len(hits) > CUTOFF or len(set(hits)) != len(hits) or not set(hits) <= eligible:
+                raise ValueError("invalid shortlist")
+        yield name, ordinary, diverse
+
+
 def score(rows, predict):
     totals = defaultdict(Counter)
     count = 0
     for query, pool, relevant in rows:
         count += 1
-        result = predict(query, pool)
-        for name in ("default", "sound", "style"):
-            ordinary, diverse = result[name]
-            if len(ordinary) != len(diverse) or ordinary[:1] != diverse[:1]:
-                raise ValueError("diversification changed the first result or list length")
-            for hits in (ordinary, diverse):
-                if len(hits) > CUTOFF or len(set(hits)) != len(hits) or not set(hits) <= set(pool):
-                    raise ValueError("invalid shortlist")
+        for name, ordinary, diverse in checked(predict(query, pool), pool):
             a, b = (len(relevant.intersection(hits)) for hits in (ordinary, diverse))
             totals[name].update({
                 "top1": len(relevant.intersection(ordinary[:1])),
@@ -56,7 +62,8 @@ def score(rows, predict):
     return {"trials": count, "slots": count * CUTOFF, "profiles": dict(totals)}
 
 
-def run(items, *, originals=None, accept=None, executable=None):
+def with_ranker(items, measure, executable=None):
+    """Analyze once and let measure request only the rankings it needs."""
     command = ["cargo", "run", "--release", "--frozen", "--quiet", "--example", "shortlist"]
     if executable is not None:
         command = [str(executable.resolve())]
@@ -81,10 +88,17 @@ def run(items, *, originals=None, accept=None, executable=None):
                     child.stdin.write(audio)
                 entries.append(entry)
             child.stdin.write(b"0\n")
-            result = score(trials(entries, originals=originals, accept=accept), predict)
+            result = measure(entries, predict)
         if child.wait():
             raise RuntimeError("shortlist evaluation failed")
     return result
+
+
+def run(items, *, originals=None, accept=None, executable=None):
+    def measure(entries, predict):
+        return score(trials(entries, originals=originals, accept=accept), predict)
+
+    return with_ranker(items, measure, executable)
 
 
 def evaluate(source, guitarset=False, *, seconds=None, starts=None, cross_role=False, executable=None):
