@@ -81,7 +81,7 @@ impl Tonality {
         }
 
         let frames = (samples.len() / width) as u64;
-        let mut spectrum = SpectralAnalyzer::new(width, sample_rate, Some(frames));
+        let mut spectrum = SpectralAnalyzer::for_loop(width, sample_rate, frames);
         let start = origin(samples, width) * width;
         for slice in [&samples[start..], &samples[..start]] {
             for frame in slice.chunks_exact(width) {

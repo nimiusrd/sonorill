@@ -224,12 +224,21 @@ pub(crate) struct SpectralAnalyzer {
     window_power: Vec<f64>,
     pitch_window: Option<PitchWindow>,
     chroma: ChromaAccumulator,
-    change: SpectralChange,
+    change: Option<SpectralChange>,
+    profile: KeyProfile,
     short: Option<Box<ShortPitch>>,
 }
 
 impl SpectralAnalyzer {
     pub(crate) fn new(channels: usize, rate: u32, frames: Option<u64>) -> Self {
+        Self::with_profile(channels, rate, frames, KeyProfile::Recording)
+    }
+
+    pub(crate) fn for_loop(channels: usize, rate: u32, frames: u64) -> Self {
+        Self::with_profile(channels, rate, Some(frames), KeyProfile::Loop)
+    }
+
+    fn with_profile(channels: usize, rate: u32, frames: Option<u64>, profile: KeyProfile) -> Self {
         Self {
             channels,
             rate,
@@ -244,7 +253,8 @@ impl SpectralAnalyzer {
             window_power: vec![0.0; FFT_SIZE / 2 + 1],
             pitch_window: PitchWindow::new(rate, channels),
             chroma: ChromaAccumulator::default(),
-            change: SpectralChange::new(rate),
+            change: (profile == KeyProfile::Recording).then(|| SpectralChange::new(rate)),
+            profile,
             short: frames
                 .is_none_or(|n| needs_short_pass(rate, n))
                 .then(|| Box::new(ShortPitch::new(channels, rate))),
@@ -292,7 +302,9 @@ impl SpectralAnalyzer {
         for (sum, power) in self.power.iter_mut().zip(&self.window_power) {
             *sum += power;
         }
-        self.change.push(&self.window_power);
+        if let Some(change) = &mut self.change {
+            change.push(&self.window_power);
+        }
         if let Some(pitch) = &mut self.pitch_window {
             pitch.append_hop(&self.input, self.channels);
             if pitch.samples.len() == FFT_SIZE * self.channels {
@@ -306,7 +318,10 @@ impl SpectralAnalyzer {
     }
 
     fn accumulate_pitch(&mut self, bin_hz: f64) {
-        self.chroma.add_window(&self.window_power, bin_hz, false);
+        let strengths = self.chroma.add_window(&self.window_power, bin_hz, false);
+        if let Some(change) = &mut self.change {
+            change.pitch.push(strengths);
+        }
         if let Some(short) = &mut self.short {
             short.chroma.add_window(&self.window_power, bin_hz, true);
         }
@@ -334,21 +349,11 @@ impl SpectralAnalyzer {
         }
     }
 
-    pub(crate) fn finish(self, frames: u64, texture: &mut Texture) -> (Spectrum, Tonality) {
-        self.finish_with(frames, texture, KeyProfile::Recording)
-    }
-
     pub(crate) fn finish_loop(self, frames: u64) -> Tonality {
-        self.finish_with(frames, &mut Texture::default(), KeyProfile::Loop)
-            .1
+        self.finish(frames, &mut Texture::default()).1
     }
 
-    fn finish_with(
-        mut self,
-        frames: u64,
-        texture: &mut Texture,
-        profile: KeyProfile,
-    ) -> (Spectrum, Tonality) {
+    pub(crate) fn finish(mut self, frames: u64, texture: &mut Texture) -> (Spectrum, Tonality) {
         while self.filled > 0 {
             self.input[self.filled * self.channels..].fill(0.0);
             self.analyze_window();
@@ -360,8 +365,9 @@ impl SpectralAnalyzer {
         {
             self.analyze_pitch_window();
         }
-        texture.spectral_edges = self.change.edges();
-        texture.spectral_change = self.change.finish();
+        if let Some(change) = self.change {
+            change.write_to(texture);
+        }
         let mut result = Spectrum {
             dominant_hz: None,
             centroid_hz: None,
@@ -385,9 +391,13 @@ impl SpectralAnalyzer {
                 );
                 short.chroma
             });
-        let tonality = self
-            .chroma
-            .finish(frames, self.rate, total / stride as f64, dense, profile);
+        let tonality = self.chroma.finish(
+            frames,
+            self.rate,
+            total / stride as f64,
+            dense,
+            self.profile,
+        );
         if total == 0.0 {
             return (result, tonality);
         }

@@ -14,6 +14,8 @@
 //! # Ok::<(), sonorill::Error>(())
 //! ```
 
+mod cepstrum;
+mod contour;
 mod error;
 mod loops;
 mod metrics;
@@ -25,6 +27,8 @@ mod tonality;
 mod wav;
 mod waveform;
 
+pub use cepstrum::{MFCC_COUNT, Mfcc};
+pub use contour::PitchContour;
 pub use error::Error;
 pub use metrics::{Metrics, SECTIONS};
 pub use rhythm::Rhythm;
@@ -68,7 +72,7 @@ pub struct Report {
     pub rhythm: Rhythm,
     /// Octave-folded pitch content and estimated global key.
     pub tonality: Tonality,
-    /// Changes in spectral balance and short-term onset timing.
+    /// Spectral changes, timbre, pitch movement and short-term onset timing.
     pub texture: Texture,
     /// Relative musical attributes and level contour used for comparison.
     pub metrics: Metrics,

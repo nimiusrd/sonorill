@@ -1,7 +1,8 @@
-//! Short-time changes used for comparing recordings. Both accumulators
-//! have fixed size and reuse transforms already needed by the analyzer.
+//! Acoustic descriptors that reuse transforms already needed by the analyzer.
 
-use crate::FFT_SIZE;
+use crate::cepstrum::Cepstrum;
+use crate::contour::PitchHistory;
+use crate::{FFT_SIZE, Mfcc, PitchContour};
 
 pub(crate) const BANDS: usize = 24;
 pub(crate) const BINS: usize = 12;
@@ -21,6 +22,13 @@ pub struct Texture {
     /// non-silent window, using the same relative amplitudes and weighting.
     /// The first band is compared to zero. None on silence.
     pub spectral_edges: Option<[f64; BANDS]>,
+    /// Mel-frequency cepstral statistics for comparing spectral envelopes.
+    /// Requires two windows with in-band energy, a rate of at least 22,050 Hz
+    /// and sufficient frequency resolution for all 64 filters.
+    pub mfcc: Option<Mfcc>,
+    /// Changes in pitch-class balance across the recording. None with
+    /// fewer than 16 pitch windows or negligible variation.
+    pub pitch_contour: Option<PitchContour>,
     /// Centered autocorrelation of onset strength in −1..=1. Groups of
     /// three lags (about 10–30, 40–60, …, 340–360 ms). None without about
     /// one second of measurements, a suitable time base or enough variation.
@@ -28,6 +36,8 @@ pub struct Texture {
 }
 
 pub(crate) struct SpectralChange {
+    pub(crate) pitch: PitchHistory,
+    cepstrum: Option<Cepstrum>,
     ends: [usize; BANDS],
     previous: Option<[f64; BANDS]>,
     change: [f64; BANDS],
@@ -48,6 +58,8 @@ impl SpectralChange {
             ((hz * FFT_SIZE as f64 / f64::from(rate)).ceil() as usize).min(bins)
         });
         Self {
+            cepstrum: Cepstrum::new(rate),
+            pitch: PitchHistory::default(),
             ends,
             previous: None,
             change: [0.0; BANDS],
@@ -72,6 +84,9 @@ impl SpectralChange {
         let sum = amplitudes.iter().sum::<f64>();
         let current = amplitudes.map(|a| a / sum);
         let weight = total.sqrt().sqrt();
+        if let Some(cepstrum) = &mut self.cepstrum {
+            cepstrum.push(power, weight);
+        }
         // Measure contrast before averaging. Peaks that trade places in
         // neighboring bands would disappear in the mean spectrum.
         let mut lower = 0.0;
@@ -92,8 +107,15 @@ impl SpectralChange {
         (self.edge_weight > 0.0).then(|| self.edges.map(|x| x / self.edge_weight))
     }
 
-    pub(crate) fn finish(self) -> Option<[f64; BANDS]> {
+    pub(crate) fn finish(&self) -> Option<[f64; BANDS]> {
         (self.weight > 0.0).then(|| self.change.map(|x| x / self.weight))
+    }
+
+    pub(crate) fn write_to(self, texture: &mut Texture) {
+        texture.spectral_edges = self.edges();
+        texture.spectral_change = self.finish();
+        texture.pitch_contour = self.pitch.finish();
+        texture.mfcc = self.cepstrum.and_then(Cepstrum::finish);
     }
 }
 

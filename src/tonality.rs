@@ -244,10 +244,10 @@ pub(crate) struct ChromaAccumulator {
 }
 
 impl ChromaAccumulator {
-    pub(crate) fn add_window(&mut self, power: &[f64], bin_hz: f64, dense: bool) {
+    pub(crate) fn add_window(&mut self, power: &[f64], bin_hz: f64, dense: bool) -> [f64; 12] {
         let total: f64 = power.iter().sum();
         if total == 0.0 {
-            return;
+            return [0.0; 12];
         }
         // Ignore diffuse energy and sidelobes of dominant tones, especially
         // where the input starts or ends partway through a window.
@@ -314,8 +314,8 @@ impl ChromaAccumulator {
         // Keep a two-second half-life even with extra windows between hops.
         let phases = if dense { PHASES } else { 1 };
         let decay = (-0.25 / (bin_hz * phases as f64)).exp2();
-        for (i, energy) in folded.iter().enumerate() {
-            let strength = level * energy.powf(0.75);
+        let strengths = folded.map(|energy| level * energy.powf(0.75));
+        for (i, &strength) in strengths.iter().enumerate() {
             self.weights[i] += strength;
             // Co-occurring thirds and fifths give extra support to a possible
             // chord root in key estimation, without changing reported chroma.
@@ -328,6 +328,7 @@ impl ChromaAccumulator {
             self.ending[i] = self.ending[i] * decay + weight;
         }
         self.partial.add(folded, level * level);
+        strengths
     }
 
     pub(crate) fn finish(

@@ -61,6 +61,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let default = SimilarityWeights::default();
     let fixed = [
         ("default", default),
+        ("arrangement", SimilarityWeights::ARRANGEMENT),
         ("performance", SimilarityWeights::PERFORMANCE),
         ("sound", SimilarityWeights::SOUND),
         ("style", SimilarityWeights::STYLE),

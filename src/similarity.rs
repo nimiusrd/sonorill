@@ -1,7 +1,10 @@
 //! Compare track summaries without retaining samples, waveforms or beat lists.
 
 use crate::texture::{BANDS, BINS};
-use crate::{BAND_EDGES_HZ, Metrics, PITCH_CLASSES, Report, SECTIONS, SILENCE_PEAK, Texture};
+use crate::{
+    BAND_EDGES_HZ, Metrics, Mfcc, PITCH_CLASSES, PitchContour, Report, SECTIONS, SILENCE_PEAK,
+    Texture,
+};
 use std::collections::BTreeMap;
 
 // Sixth-beat resolution covers both binary and triplet divisions.
@@ -18,6 +21,8 @@ pub struct TrackFeatures {
     // Cache transformations once per recording.
     ranked_change: [f64; BANDS],
     local: Option<LocalTimbre>,
+    mfcc: Option<Mfcc>,
+    pitch_contour: Option<PitchContour>,
     activity: f64,
     onset_strength: f64,
     bands: [f64; BAND_EDGES_HZ.len()],
@@ -47,6 +52,8 @@ impl Report {
                 onset: self.texture.onset_correlation,
                 ranked_change,
                 local: LocalTimbre::new(&self.texture),
+                mfcc: self.texture.mfcc,
+                pitch_contour: self.texture.pitch_contour,
                 activity,
                 onset_strength,
                 bands: self.spectrum.band_power,
@@ -85,9 +92,9 @@ impl Report {
 /// Relative importance of each similarity component. Set a weight to zero to omit it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SimilarityWeights {
-    /// Spectral balance and change (default 35).
+    /// Spectral balance, change and cepstral statistics (default 35).
     pub timbre: u16,
-    /// Pitch-class overlap (default 15).
+    /// Pitch-class overlap and ordered changes (default 15).
     pub harmony: u16,
     /// BPM proximity (default 10).
     pub tempo: u16,
@@ -128,6 +135,17 @@ impl SimilarityWeights {
         rhythm: 5,
         energy: 5,
         structure: 5,
+    };
+
+    /// Find another arrangement of a work. Emphasize pitch content and
+    /// the order of sections, allowing for changes in instrumentation and tempo.
+    pub const ARRANGEMENT: Self = Self {
+        timbre: 5,
+        harmony: 40,
+        tempo: 5,
+        rhythm: 10,
+        energy: 5,
+        structure: 35,
     };
 
     /// Emphasize spectral changes and balance across pieces, ignoring tempo.
@@ -187,10 +205,11 @@ impl Default for SimilarityWeights {
 pub struct Similarity {
     /// Weighted mean over the available components.
     pub score: f64,
-    /// Spectral changes, band overlap, brightness and bass. Includes
+    /// Spectral changes, band overlap, brightness, bass and MFCCs. Includes
     /// local spectral contrast for excerpts of much longer recordings.
     pub timbre: f64,
-    /// Absolute pitch-class overlap, if both tracks have chroma.
+    /// Pitch-class overlap, if both tracks have chroma. Strongly aligned
+    /// changes in longer recordings can partially compensate for a transposition.
     pub harmony: Option<f64>,
     /// Closeness on a log scale, if both tracks have BPM.
     pub tempo: Option<f64>,
@@ -283,8 +302,82 @@ fn excerpt_weight(seconds: f64, longer: f64) -> f64 {
     }
 }
 
+// Compare rises and falls independently of how much the mix compresses
+// the level range. Weight by the smaller level range at the call site.
+fn level_agreement(a: &Metrics, b: &Metrics) -> Option<f64> {
+    let x = a.level_contour;
+    let y = b.level_contour;
+    let mx = x.iter().sum::<f64>() / SECTIONS as f64;
+    let my = y.iter().sum::<f64>() / SECTIONS as f64;
+    let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
+    for (u, v) in x.iter().zip(y) {
+        let (p, q) = (u - mx, v - my);
+        xx += p * p;
+        xy += p * q;
+        yy += q * q;
+    }
+    (xx.min(yy) > f64::EPSILON).then(|| (xy / (xx * yy).sqrt()).clamp(0.0, 1.0))
+}
+
 impl TrackFeatures {
-    fn timbre(&self, other: &Self, seconds: f64, longer: f64) -> f64 {
+    fn harmony(&self, other: &Self, ordered: f64) -> Option<f64> {
+        let (a, b) = (self.chroma.as_ref()?, other.chroma.as_ref()?);
+        let global = overlap(a, b);
+        let (Some(x), Some(y)) = (&self.pitch_contour, &other.pitch_contour) else {
+            return Some(global);
+        };
+        if ordered == 0.0 {
+            return Some(global);
+        }
+        // Strong common motion supports the overlap. Square the correlation
+        // to damp chance excursions and never add more than the overlap or
+        // the headroom. Limit the penalty for unrelated movement so a short
+        // candidate cannot win just because it lacks an ordered comparison.
+        let combine = |base: f64, agreement: f64| {
+            let shared = agreement.powi(2);
+            let gain = base.min(1.0 - base) * shared / (0.25 + 0.75 * shared);
+            let penalty = base * (1.0 - shared) / 16.0;
+            base + ordered * (gain - penalty)
+        };
+        let direct = combine(global, x.similarity(y));
+        let mut best = direct;
+        // Require one consistent pitch shift across all sections. Even
+        // perfect alignment can recover only half the gap to a direct hit.
+        for (shift, agreement) in x.transpositions(y) {
+            // Sum in the same order after swapping the recordings.
+            let mut differences: [f64; PITCH_CLASSES.len()] =
+                std::array::from_fn(|i| (a[i] - b[(i + shift) % b.len()]).abs());
+            differences.sort_unstable_by(f64::total_cmp);
+            let shifted = (1.0 - 0.5 * differences.iter().sum::<f64>()).max(0.0);
+            let gain = combine(shifted, agreement) - direct;
+            best = best.max(direct + ordered * (agreement - 0.5) * gain);
+        }
+        Some(best)
+    }
+
+    fn structure(&self, other: &Self, excerpt: f64, ordered: f64, drift: f64) -> f64 {
+        let (a, b) = (&self.metrics, &other.metrics);
+        let contrast = (a.contrast - b.contrast).abs();
+        let complexity = (a.complexity - b.complexity).abs();
+        let contour = distance(&a.level_contour, &b.level_contour) / SECTIONS as f64;
+        let mut shape = contour + excerpt * (0.5 * (contrast + complexity) - contour);
+        let evidence = ordered * (8.0 * a.contrast.min(b.contrast)).min(1.0);
+        if evidence > 0.0 {
+            if let Some(agreement) = level_agreement(a, b) {
+                // Half the support from aligned levels is independent of
+                // duration. The rest fades with drift in units of sections.
+                let aligned = agreement * (0.5 + 0.5 / (1.0 + drift * drift));
+                let penalty = (1.0 - shape) * (1.0 - aligned) / 8.0;
+                shape += evidence * (penalty - shape * aligned);
+            }
+        }
+        1.0 - 0.6 * shape
+            - 0.15 * (a.dynamics - b.dynamics).abs()
+            - 0.15 * contrast
+            - 0.1 * complexity
+    }
+
+    fn spectral_balance(&self, other: &Self, seconds: f64, longer: f64) -> f64 {
         let (a, b) = (&self.metrics, &other.metrics);
         let balance = 0.6 * overlap(&self.bands, &other.bands)
             + 0.25 * (1.0 - (a.brightness - b.brightness).abs())
@@ -328,12 +421,17 @@ impl TrackFeatures {
         let (a, b) = (&self.metrics, &other.metrics);
         let shorter = self.duration.min(other.duration);
         let longer = self.duration.max(other.duration);
-        let timbre = self.timbre(other, shorter, longer);
-        let harmony = self
-            .chroma
-            .as_ref()
-            .zip(other.chroma.as_ref())
-            .map(|(x, y)| overlap(x, y));
+        let mut timbre = self.spectral_balance(other, shorter, longer);
+        if let (Some(x), Some(y)) = (&self.mfcc, &other.mfcc) {
+            // A second view of the envelope can discount a match, but
+            // cannot turn a poor spectral match into a good one.
+            timbre *= 0.875 + 0.125 * x.similarity(y);
+        }
+        // Allow enough time to observe several notes per section. Fade in
+        // ordered comparisons from two to four seconds per section.
+        let excerpt = excerpt_weight(shorter, longer);
+        let ordered = (shorter / (2 * SECTIONS) as f64 - 1.0).clamp(0.0, 1.0) * (1.0 - excerpt);
+        let harmony = self.harmony(other, ordered);
         let tempo = self
             .bpm
             .zip(other.bpm)
@@ -356,17 +454,12 @@ impl TrackFeatures {
             _ => rhythm,
         };
         let energy = 1.0 - (a.energy - b.energy).abs();
-        let contrast = (a.contrast - b.contrast).abs();
-        let complexity = (a.complexity - b.complexity).abs();
-        // Short excerpts cannot establish the order of sections.
-        let excerpt = excerpt_weight(shorter, longer);
-        let contour = distance(&a.level_contour, &b.level_contour) / SECTIONS as f64;
-        let shape = contour + excerpt * (0.5 * (contrast + complexity) - contour);
-        let structure = 1.0
-            - 0.6 * shape
-            - 0.15 * (a.dynamics - b.dynamics).abs()
-            - 0.15 * contrast
-            - 0.1 * complexity;
+        let drift = if ordered > 0.0 {
+            SECTIONS as f64 * (1.0 - shorter / longer)
+        } else {
+            0.0
+        };
+        let structure = self.structure(other, excerpt, ordered, drift);
 
         let mut total = 0.0;
         let mut sum = 0.0;

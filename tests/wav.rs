@@ -269,8 +269,15 @@ fn cli_search_recurses_deduplicates_and_skips_unusable_candidates() {
     let diverse = search(&["--diverse"], &query);
     assert!(diverse.status.success());
     assert_eq!(diverse.stdout, result.stdout);
-    let profiles = ["balanced", "performance", "sound", "style", "segment"]
-        .map(|name| search(&["--profile", name, "--limit", "1"], &query));
+    let profiles = [
+        "balanced",
+        "arrangement",
+        "performance",
+        "sound",
+        "style",
+        "segment",
+    ]
+    .map(|name| search(&["--profile", name, "--limit", "1"], &query));
     let missing = search(&["--weights", "tempo=1"], &query);
     let quiet = search(&[], &silent);
     fs::remove_dir_all(&root).unwrap();

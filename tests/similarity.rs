@@ -469,6 +469,14 @@ fn texture_retains_only_finite_bounded_values_at_extreme_rates_and_levels() {
         if let Some(c) = t.onset_correlation {
             assert!(c.iter().all(|x| (-1.0..=1.0).contains(x)));
         }
+        if let Some(c) = t.mfcc {
+            assert!(c.mean().iter().all(|x| x.is_finite()));
+            assert!(c.std_dev().iter().all(|x| x.is_finite() && *x >= 0.0));
+            assert_eq!(c.similarity(&c), 1.0);
+        }
+        if let Some(p) = t.pitch_contour {
+            assert_eq!(p.similarity(&p), 1.0);
+        }
     }
     assert_eq!(analyze(&[0.0; 16000]).texture, Default::default());
 }
@@ -793,4 +801,165 @@ fn unmeasured_overlap_cannot_penalize_a_diverse_pick() {
         result.iter().map(|hit| *hit.id).collect::<Vec<_>>(),
         [1, 3, 2]
     );
+}
+
+fn two_registers(reverse: bool) -> Vec<f32> {
+    let mut pcm = tone(220.0).repeat(32);
+    pcm.extend(tone(330.0).repeat(32));
+    if reverse {
+        pcm.rotate_left(32 * 8000);
+    }
+    pcm
+}
+
+#[test]
+fn pitch_contours_survive_gain_and_chunking_and_preserve_section_order() {
+    let pcm = two_registers(false);
+    let forward = analyze(&pcm).texture.pitch_contour.unwrap();
+    let reverse = analyze(&two_registers(true)).texture.pitch_contour.unwrap();
+    let mut scaled = Analyzer::new(8000, 1).unwrap();
+    let quieter: Vec<_> = pcm.iter().map(|x| -x * 0.125).collect();
+    for chunk in quieter.chunks(733) {
+        scaled.process(chunk).unwrap();
+    }
+    assert_eq!(
+        scaled.finish().unwrap().texture.pitch_contour,
+        Some(forward)
+    );
+    assert_eq!(forward.similarity(&forward), 1.0);
+    assert_eq!(forward.similarity(&reverse), 0.0);
+    assert_eq!(reverse.similarity(&forward), 0.0);
+}
+
+#[test]
+fn arrangement_follows_pitch_order_at_equal_tempo_duration_and_global_chroma() {
+    let mut report = analyze(&two_registers(false));
+    let seed = report.features().unwrap();
+    let forward = report.texture.pitch_contour;
+    report.texture.pitch_contour = analyze(&two_registers(true)).texture.pitch_contour;
+    let reversed = report.features().unwrap();
+    let weights = SimilarityWeights::ARRANGEMENT;
+    let same = seed.similarity(&seed, weights).unwrap();
+    let other = seed.similarity(&reversed, weights).unwrap();
+    assert!(same.harmony > other.harmony);
+    assert_eq!(Some(other), reversed.similarity(&seed, weights));
+    assert_eq!(other.timbre, same.timbre);
+    assert_eq!(other.structure, same.structure);
+    let style = SimilarityWeights::STYLE;
+    assert_eq!(
+        seed.similarity(&seed, style).unwrap().score,
+        seed.similarity(&reversed, style).unwrap().score
+    );
+    let catalog = BTreeMap::from([(0, seed), (1, reversed), (2, seed)]);
+    assert_eq!(*find_similar(&catalog, &0, 1, weights)[0].id, 2);
+
+    report.texture.pitch_contour = None;
+    let missing = report.features().unwrap();
+    assert_eq!(
+        seed.similarity(&missing, weights).unwrap().harmony,
+        same.harmony
+    );
+    report.texture.pitch_contour = forward;
+    for seconds in [6, 16, 32, 48, 64] {
+        report.frames = seconds * 8000;
+        let hit = reversed
+            .similarity(&report.features().unwrap(), weights)
+            .unwrap();
+        if seconds <= 32 {
+            assert_eq!(hit.harmony, same.harmony);
+        } else if seconds == 48 {
+            assert!(other.harmony < hit.harmony && hit.harmony < same.harmony);
+        } else {
+            assert_eq!(hit.harmony, other.harmony);
+        }
+    }
+}
+
+#[test]
+fn transposed_motion_counts_partly_and_only_for_long_enough_recordings() {
+    let sequence = |step: f64| {
+        let mut input = tone(220.0 * step).repeat(32);
+        input.extend(tone(330.0 * step).repeat(32));
+        analyze(&input)
+    };
+    let original = sequence(1.0);
+    let mut transposed = sequence(2.0_f64.powf(2.0 / 12.0));
+    let seed = original.features().unwrap();
+    let candidate = transposed.features().unwrap();
+    let weights = SimilarityWeights::ARRANGEMENT;
+    let hit = seed.similarity(&candidate, weights).unwrap();
+    assert_eq!(Some(hit), candidate.similarity(&seed, weights));
+    let score = hit.harmony.unwrap();
+    assert!((0.4..0.6).contains(&score), "{score}");
+    assert!(score < seed.similarity(&seed, weights).unwrap().harmony.unwrap());
+
+    transposed.frames = 32 * 8000;
+    let clip = transposed.features().unwrap();
+    let unshifted = seed.similarity(&clip, weights).unwrap().harmony.unwrap();
+    assert!(unshifted < 0.05);
+    transposed.frames = 64 * 8000;
+    transposed.texture.pitch_contour = None;
+    let missing = transposed.features().unwrap();
+    assert_eq!(
+        seed.similarity(&missing, weights).unwrap().harmony,
+        Some(unshifted)
+    );
+}
+
+#[test]
+fn aligned_level_changes_tolerate_compression_but_duration_alone_is_not_a_match() {
+    let mut report = analyze(&tone(220.0));
+    let mut track = |seconds, depth: f64, reverse| {
+        report.frames = seconds * 8_000_u64;
+        report.metrics.contrast = depth;
+        report.metrics.level_contour = std::array::from_fn(|i| {
+            if (i < SECTIONS / 2) == reverse {
+                1.0
+            } else {
+                1.0 - depth
+            }
+        });
+        report.features().unwrap()
+    };
+    let query = track(80, 0.5, false);
+    let compare = |candidate: TrackFeatures| {
+        let w = SimilarityWeights::STYLE;
+        let hit = query.similarity(&candidate, w).unwrap();
+        assert_eq!(Some(hit), candidate.similarity(&query, w));
+        assert!((0.0..=1.0).contains(&hit.structure));
+        hit.structure
+    };
+    let compressed = compare(track(80, 0.25, false));
+    let stretched = compare(track(120, 0.25, false));
+    let opposite = compare(track(80, 0.25, true));
+    assert!(compressed > stretched && stretched > opposite);
+    assert_eq!(
+        compare(track(80, 0.25, true)),
+        compare(track(120, 0.25, true))
+    );
+    assert_eq!(
+        compare(track(80, 0.0, false)),
+        compare(track(120, 0.0, false))
+    );
+    assert_eq!(compare(query), 1.0);
+}
+
+#[test]
+fn short_candidates_cannot_win_by_avoiding_large_temporal_penalties() {
+    let mut report = analyze(&two_registers(false));
+    report.metrics.energy = 0.8;
+    report.metrics.contrast = 0.2;
+    report.metrics.level_contour =
+        std::array::from_fn(|i| if i < SECTIONS / 2 { 0.8 } else { 1.0 });
+    let query = report.features().unwrap();
+    report.metrics.level_contour.reverse();
+    report.texture.pitch_contour = analyze(&two_registers(true)).texture.pitch_contour;
+    let full = report.features().unwrap();
+    report.frames = 6 * 8000;
+    report.metrics.energy = 0.4;
+    let clip = report.features().unwrap();
+    let tracks = BTreeMap::from([(0, query), (1, clip), (2, full)]);
+    let hits = find_similar(&tracks, &0, 2, SimilarityWeights::default());
+    assert_eq!(*hits[0].id, 2);
+    assert!(hits[0].similarity.score > hits[1].similarity.score);
 }

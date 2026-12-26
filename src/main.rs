@@ -24,7 +24,7 @@ Analyze a WAV file or standard input (-) and write JSON to standard output.
   --diverse    Keep the closest match first, then favor less redundant tracks
   --work-map FILE  Exclude the query work and keep one hit per other work (TSV with work and wav)
   --limit N    Return at most N matches (default 10)
-  --profile    Choose balanced (default), performance, sound, style or segment
+  --profile    Choose balanced (default), arrangement, performance, sound, style or segment
   --weights    Set relative weights, e.g. tempo=3,timbre=1 (others zero)
                Defaults: timbre=35,harmony=15,tempo=10,rhythm=10,energy=10,structure=20
   --demo-similar  Compare four synthetic tracks
