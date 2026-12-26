@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import wave
 
 from fmak import NOTES
-from modes import agreement, guitarset, labeled_files, relation, summary, transpose
+from modes import agreement, guitarset, labeled_files, local, relation, short, short_clips, summary, transpose
 from test_versions import wav
 
 
@@ -68,8 +68,59 @@ class ModeTests(unittest.TestCase):
         self.assertEqual(result["all"]["continuous"]["minor"]["n"], 6)
         self.assertEqual(result["all"]["checked"]["minor"]["current"]["exact"], 3)
         self.assertEqual(result["full_groups"]["role"]["comp"]["minor"]["n"], 2)
+        self.assertEqual(result["continuous_groups"]["role"]["comp"]["minor"]["n"], 4)
         self.assertEqual(result["full_groups"]["style"]["BN"]["minor"]["n"], 2)
         self.assertEqual(result["full_groups"]["player"]["05"]["minor"]["n"], 1)
+
+    def test_short_windows_have_fixed_lengths_and_positions(self):
+        data = io.BytesIO()
+        with wave.open(data, "wb") as w:
+            w.setparams((1, 1, 10, 0, "NONE", ""))
+            w.writeframes(bytes(range(200)))
+        with wave.open(io.BytesIO(data.getvalue()), "rb") as w:
+            for seconds, starts in ((3, [35, 135]), (6, [20, 120]), (7, [65]), (10, [50])):
+                clips = short_clips(w, seconds)
+                for start, clip in zip(starts, clips, strict=True):
+                    with wave.open(io.BytesIO(clip), "rb") as cut:
+                        self.assertEqual(cut.readframes(200), bytes(range(start, start + seconds * 10)))
+            with self.assertRaisesRegex(ValueError, "too short"):
+                short_clips(w, 21)
+
+    def test_duration_sweep_uses_the_same_annotation_and_joint_holdout(self):
+        data = io.BytesIO()
+        with wave.open(data, "wb") as w:
+            w.setparams((1, 1, 10, 0, "NONE", ""))
+            w.writeframes(bytes(range(200)))
+        audio = Mock()
+        audio.read.return_value = data.getvalue()
+        files = nullcontext((["04_BN1-147-Gb_solo"], audio, None))
+        with (
+            patch("modes.guitarset_source", return_value=files),
+            patch("modes.annotated_key", return_value="C major"),
+            patch("modes.compare", side_effect=lambda items, _: [
+                (label, ("C major", "A minor")) for label, _ in items
+            ]),
+        ):
+            result = short(None, True)
+        self.assertEqual(result["held_out_both"]["3s"]["major"]["common"]["relative_to_exact"], 2)
+        self.assertEqual(result["held_out_players"]["8s"]["major"]["n"], 1)
+        self.assertEqual(result["development"]["3s"]["major"]["n"], 0)
+
+    def test_local_splits_use_frame_count_and_keep_the_boundary_in_the_long_group(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for frames in (799, 800):
+                with wave.open(str(root / f"{frames}.wav"), "wb") as stream:
+                    stream.setparams((1, 1, 100, 0, "NONE", ""))
+                    stream.writeframes(bytes(frames))
+            manifest = root / "keys.tsv"
+            manifest.write_text("key\twav\nA minor\t799.wav\nC major\t800.wav\n")
+            with patch("modes.compare", side_effect=lambda items, _: [
+                    (label, (None, None)) for label, _ in items]):
+                result = local(manifest, False)
+            self.assertEqual(result["under_8s"]["minor"]["current"]["unknown"], 1)
+            self.assertEqual(result["at_least_8s"]["major"]["n"], 1)
+            self.assertEqual(result["under_8s"]["major"]["n"], 0)
 
     def test_transposition_preserves_pcm_and_mode_across_octaves(self):
         with TemporaryDirectory() as tmp:

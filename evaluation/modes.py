@@ -10,8 +10,8 @@ from pathlib import Path
 import wave
 
 from benchmark import (
-    HELD_OUT_PLAYERS, analyze, clip_bytes, development_item, excerpt_pair, guitarset_source,
-    key_name, style,
+    HELD_OUT_PLAYERS, HELD_OUT_SHEETS, analyze, clip_bytes, development_item, excerpt_pair,
+    guitarset_source, key_name, style,
 )
 from fmak import NOTES
 from sampling import distributed_pair
@@ -107,10 +107,22 @@ def compare(items, baseline):
 
 
 def local(source, baseline):
-    records = [(ref, *keys) for (_, ref), keys in compare(labeled_files(source), baseline)]
-    if not records:
+    def items():
+        for (_, ref), path in labeled_files(source):
+            with wave.open(str(path), "rb") as audio:
+                short = audio.getnframes() < 8 * audio.getframerate()
+            yield (short, ref), path
+
+    groups = {True: [], False: []}
+    for (short, ref), keys in compare(items(), baseline):
+        groups[short].append((ref, *keys))
+    if not any(groups.values()):
         raise ValueError("no labeled recordings")
-    return summary(records, baseline)
+    return {
+        **summary(groups[True] + groups[False], baseline),
+        "under_8s": summary(groups[True], baseline),
+        "at_least_8s": summary(groups[False], baseline),
+    }
 
 
 def inputs(names, audio):
@@ -178,32 +190,77 @@ def guitarset(root, baseline):
             "checked": [(ref, *agreement(c, d))],
         })
 
+    return {
+        **by_split(names, tracks, baseline),
+        "full_groups": by_group(names, tracks, "full", baseline),
+        "continuous_groups": by_group(names, tracks, "continuous", baseline),
+    }
+
+
+def by_group(names, tracks, view, baseline):
+    groups = {field: defaultdict(list) for field in ("player", "style", "role")}
+    for name, track in zip(names, tracks, strict=True):
+        player, lead, role = name.split("_")
+        groups["player"][player].extend(track[view])
+        groups["style"][style(lead)].extend(track[view])
+        groups["role"][role].extend(track[view])
+
+    return {
+        field: {k: summary(v, baseline) for k, v in sorted(bucket.items())}
+        for field, bucket in groups.items()
+    }
+
+
+def by_split(names, tracks, baseline):
     def subset(accept):
         selected = [t for n, t in zip(names, tracks, strict=True) if accept(n)]
         return {view: summary([row for t in selected for row in t[view]], baseline)
                 for view in tracks[0]}
-
-    groups = {field: defaultdict(list) for field in ("player", "style", "role")}
-    for name, track in zip(names, tracks, strict=True):
-        player, lead, role = name.split("_")
-        groups["player"][player].extend(track["full"])
-        groups["style"][style(lead)].extend(track["full"])
-        groups["role"][role].extend(track["full"])
 
     return {
         "all": subset(lambda _: True),
         "development": subset(development_item),
         "validation": subset(lambda n: not development_item(n) and n[:2] not in HELD_OUT_PLAYERS),
         "held_out_players": subset(lambda n: n[:2] in HELD_OUT_PLAYERS),
-        "full_groups": {
-            field: {k: summary(v, baseline) for k, v in sorted(bucket.items())}
-            for field, bucket in groups.items()
-        },
+        "held_out_both": subset(lambda n: n[:2] in HELD_OUT_PLAYERS
+                                and n.split("_")[1] in HELD_OUT_SHEETS),
     }
 
 
+# Two clips centered at the quarter points, then a centered clip for
+# longer windows. No overlap within a duration. Durations reuse recordings.
+DURATIONS = (3, 4, 5, 6, 7, 8, 10)
+
+
+def short_clips(stream, seconds):
+    n = stream.getnframes()
+    length = seconds * stream.getframerate()
+    count = 2 if seconds <= 6 else 1
+    if length <= 0 or n < count * length:
+        raise ValueError("recording too short for duration sweep")
+    margin = (n - count * length) // (2 * count)
+    starts = (margin, n - length - margin) if count == 2 else (margin,)
+    return [clip_bytes(stream, start, length) for start in starts]
+
+
+def short(root, baseline):
+    def items():
+        for i, name in enumerate(names):
+            with wave.open(io.BytesIO(audio.read(name + "_mic.wav")), "rb") as stream:
+                for seconds in DURATIONS:
+                    for clip in short_clips(stream, seconds):
+                        yield (i, seconds), clip
+
+    with guitarset_source(root) as (names, audio, annotations):
+        refs = [annotated_key(annotations, name) for name in names]
+        tracks = [{f"{s}s": [] for s in DURATIONS} for _ in names]
+        for (i, seconds), keys in compare(items(), baseline):
+            tracks[i][f"{seconds}s"].append((refs[i], *keys))
+    return by_split(names, tracks, baseline)
+
+
 if __name__ == "__main__":
-    corpora = {"guitarset": guitarset, "transposed": transposed, "local": local}
+    corpora = {"guitarset": guitarset, "short": short, "transposed": transposed, "local": local}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("corpus", choices=corpora)
     parser.add_argument("source", type=Path, help="GuitarSet directory or labeled WAV manifest")

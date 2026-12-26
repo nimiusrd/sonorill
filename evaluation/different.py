@@ -9,11 +9,11 @@ from pathlib import Path
 import random
 from statistics import mean
 
-from benchmark import analyze, guitarset_source, style
+from benchmark import HELD_OUT_PLAYERS, analyze, guitarset_source, style
 from versions import pcm_digest
 
 Entry = namedtuple("Entry", "work label gallery")
-PROFILES = ("default", "performance", "style", "segment", "timbre_only")
+PROFILES = ("default", "performance", "sound", "style", "segment", "timbre_only")
 CUTOFF = 5
 DISCOUNTS = [1 / log2(i + 2) for i in range(CUTOFF)]
 
@@ -156,21 +156,56 @@ def shuffled_hits(entries, first, repeats):
     } for p, values in draws.items()}
 
 
-def score(entries, rankings, accept=None, permutations=0):
+def held_out(entries, guitarset):
+    """Keep a recording out of both sides of every development comparison."""
+    if guitarset:
+        return {i for i, e in enumerate(entries) if e.gallery[0] in HELD_OUT_PLAYERS}
+    works = sorted({e.work for e in entries})
+    random.Random(2026).shuffle(works)
+    reserved = set(works[:len(works) // 3])
+    return {i for i, e in enumerate(entries) if e.work in reserved}
+
+
+def top1_change(before, after):
+    """Count paired trial changes, then compute the query-weighted lift."""
+    gains = losses = 0
+    by_label = defaultdict(list)
+    for q, new in after.items():
+        differences = [b["top1"] - a["top1"] for a, b in zip(before[q], new, strict=True)]
+        gains += differences.count(1)
+        losses += differences.count(-1)
+        by_label[q.label].append(mean(differences))
+    lift = sum(map(sum, by_label.values())) / len(after)
+    result = {"gained": gains, "lost": losses, "lift": lift}
+    if len(by_label) > 1:
+        omit = [(lift * len(after) - sum(v)) / (len(after) - len(v)) for v in by_label.values()]
+        result["omit_one_label_lift"] = [min(omit), max(omit)]
+    return result
+
+
+def score(entries, rankings, accept=None, permutations=0, *, previous=None,
+          query_ids=None, pool_ids=None):
     """Score only pools with a possible match and report all excluded query counts."""
     if permutations < 0:
         raise ValueError("negative permutation count")
+    if permutations and (query_ids is not None or pool_ids is not None):
+        raise ValueError("label shuffling requires the complete corpus")
     pools = defaultdict(set)
     for i, entry in enumerate(entries):
-        pools[entry.gallery].add(i)
+        if pool_ids is None or i in pool_ids:
+            pools[entry.gallery].add(i)
     for pool in pools.values():
         if len({entries[j].work for j in pool}) != len(pool):
             raise ValueError("a work appears twice in a gallery")
     rows = {p: defaultdict(list) for p in ["random", *rankings]}
+    previous = previous or {}
+    prior = {p: defaultdict(list) for p in previous}
     first = {p: [] for p in rankings}
     sizes, matches, eligible = [], [], set()
     skipped = 0
     for i, q in enumerate(entries):
+        if query_ids is not None and i not in query_ids:
+            continue
         for gallery, pool in pools.items():
             if accept is not None and not accept(q, gallery):
                 continue
@@ -192,20 +227,31 @@ def score(entries, rankings, accept=None, permutations=0):
             sizes.append(n)
             matches.append(r)
             rows["random"][q].append(chance(n, r))
-            for name, order in rankings.items():
-                flags = [entries[j].label == q.label for j in order[i] if j in candidates]
-                rows[name][q].append(metrics(flags, r))
+            for orders, scores in ((rankings, rows), (previous, prior)):
+                for name, order in orders.items():
+                    flags = [entries[j].label == q.label for j in order[i] if j in candidates]
+                    scores[name][q].append(metrics(flags, r))
     if not sizes:
         raise ValueError("no query has a matching label on a different work")
     reference = {q: averages(items) for q, items in rows["random"].items()}
+    gallery_entries = [entries[i] for pool in pools.values() for i in pool]
     result = {
-        "recordings": len(entries), "works": len({q.work for q in entries}),
-        "labels": len({q.label for q in entries}), "eligible_queries": len(eligible),
+        "recordings": len(gallery_entries), "works": len({q.work for q in gallery_entries}),
+        "labels": len({q.label for q in gallery_entries}),
+        "queries": len(entries) if query_ids is None else len(query_ids),
+        "eligible_queries": len(eligible),
         "eligible_labels": len({entries[i].label for i in eligible}),
         "trials": len(sizes), "no_match_trials": skipped,
         "candidates": [min(sizes), max(sizes)], "relevant": [min(matches), max(matches)],
         "profiles": {name: summarize(data, reference) for name, data in rows.items()},
     }
+    if previous:
+        result["previous_profiles"] = {p: summarize(v, reference) for p, v in prior.items()}
+        result["top1_changes"] = {
+            p: top1_change(prior[p], rows[p]) for p in rankings if p in prior
+        }
+        if "sound" in rankings and "default" in prior:
+            result["top1_changes"]["sound_vs_default"] = top1_change(prior["default"], rows["sound"])
     if permutations:
         result["shuffled_top1_hits"] = shuffled_hits(entries, first, permutations)
     return result
@@ -220,7 +266,7 @@ def tempo_only(reports):
     return order
 
 
-def evaluate(source, guitarset=False, *, baseline=None, permutations=0):
+def evaluate(source, guitarset=False, *, baseline=None, permutations=0, splits=False):
     def run(executable):
         if not guitarset:
             return analyze(files, executable=executable)
@@ -230,15 +276,33 @@ def evaluate(source, guitarset=False, *, baseline=None, permutations=0):
             return analyze(items, executable=executable)
 
     files = None if guitarset else local_entries(source)
+    def profiles(reports, order):
+        data = {p: order[p] for p in PROFILES if p in order}
+        data["tempo_only"] = tempo_only(reports)
+        return data
+
     entries, reports, rankings = run(None)
-    profiles = {p: rankings[p] for p in PROFILES}
-    profiles["tempo_only"] = tempo_only(reports)
-    result = score(entries, profiles, other_player if guitarset else None, permutations)
+    current = profiles(reports, rankings)
+    previous = None
     if baseline is not None:
-        old_entries, _, old_rankings = run(baseline)
+        old_entries, old_reports, old_rankings = run(baseline)
         if old_entries != entries:
             raise ValueError("recording order changed during comparison")
+        previous = profiles(old_reports, old_rankings)
+
+    def measure(queries=None, pool=None, shuffles=0):
+        return score(entries, current, other_player if guitarset else None, shuffles,
+                     previous=previous, query_ids=queries, pool_ids=pool)
+
+    result = measure(shuffles=permutations)
+    if baseline is not None:
         result["identical_rankings"] = old_rankings == rankings
+    if splits:
+        test = held_out(entries, guitarset)
+        development = set(range(len(entries))) - test
+        result["development"] = measure(development, development)
+        result["held_out"] = measure(test, test)
+        result["held_out_queries"] = measure(test)
     return result
 
 
@@ -248,7 +312,9 @@ if __name__ == "__main__":
     parser.add_argument("source", type=Path, help="private TSV or a GuitarSet directory")
     parser.add_argument("--baseline", type=Path, help="earlier examples/evaluate binary")
     parser.add_argument("--permutations", type=int, default=0, help="shuffle labels by work")
+    parser.add_argument("--splits", action="store_true",
+                        help="also restrict queries and galleries by player or work")
     args = parser.parse_args()
     result = evaluate(args.source, args.corpus == "guitarset",
-                      baseline=args.baseline, permutations=args.permutations)
+                      baseline=args.baseline, permutations=args.permutations, splits=args.splits)
     print(json.dumps(result, indent=2, allow_nan=False))

@@ -4,9 +4,11 @@ from itertools import combinations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from different import (
-    Entry, averages, chance, guitar_labels, local_entries, metrics, other_player, score, shuffled_hits, tempo_only,
+    Entry, averages, chance, evaluate, guitar_labels, held_out, local_entries, metrics,
+    other_player, score, shuffled_hits, tempo_only,
 )
 from test_versions import wav
 
@@ -99,3 +101,52 @@ class DifferentWorkTests(unittest.TestCase):
                 manifest.write_text(head + row + "\n")
                 with self.assertRaises(ValueError):
                     local_entries(manifest)
+
+    def test_splits_keep_work_variants_together_and_allow_unseen_players(self):
+        local = [Entry(str(i), str(i % 2), g) for i in range(24) for g in ("a", "b")]
+        held = held_out(local, False)
+        self.assertEqual(len(held), 16)
+        self.assertTrue(all(i ^ 1 in held for i in held))
+        rev = local[::-1]
+        self.assertEqual({local[i] for i in held}, {rev[i] for i in held_out(rev, False)})
+        players = [Entry("w", "test", (p, "solo", 0)) for p in ("03", "04", "05")]
+        self.assertEqual(held_out(players, True), {1, 2})
+
+    def test_only_reserved_queries_and_pools_count_and_missing_hits_are_losses(self):
+        entries = [Entry(str(i), str(i // 2), "one") for i in range(8)]
+        entries[-1] = Entry("7", "0", "one")
+        pool = set(range(6))
+        # Same-label candidate 7 is outside the pool, 0 is the query itself.
+        old = [[7, 0, 2, 1], [7, 0]] + [[]] * 6
+        now = [[7, 1, 2], []] + [[]] * 6
+        earlier = {"default": old}
+        result = score(entries, {"sound": now}, previous=earlier, query_ids={0, 1}, pool_ids=pool)
+        self.assertEqual(result["trials"], 2)
+        self.assertEqual(result["candidates"], [5, 5])
+        self.assertEqual(result["recordings"], 6)
+        self.assertEqual(result["previous_profiles"]["default"]["queries"]["top1"], 0.5)
+        self.assertEqual(result["top1_changes"]["sound_vs_default"],
+                         {"gained": 1, "lost": 1, "lift": 0.0})
+        with self.assertRaisesRegex(ValueError, "complete corpus"):
+            score(entries, {"default": now}, permutations=1, query_ids={0})
+
+    @patch("different.local_entries", return_value=[])
+    @patch("different.analyze")
+    def test_baseline_preserves_alignment_and_does_not_require_new_profile(self, analyze, _):
+        entries = [Entry(str(i), str(i % 2), "g") for i in range(30)]
+        rows = [{"bpm": None} for _ in entries]
+        order = [list(range(30)) for _ in entries]
+        current = entries, rows, {"default": order, "sound": order}
+        old = entries, rows, {"default": order}
+        analyze.side_effect = [current, old]
+        results = evaluate(None, baseline=Path("old"), splits=True)
+        self.assertFalse(results["identical_rankings"])
+        self.assertEqual(results["development"]["recordings"], 20)
+        self.assertEqual(results["held_out"]["candidates"], [9, 9])
+        self.assertEqual(results["held_out_queries"]["candidates"], [29, 29])
+        self.assertEqual(results["held_out_queries"]["queries"], 10)
+        self.assertEqual(results["top1_changes"]["default"]["omit_one_label_lift"], [0, 0])
+        self.assertNotIn("sound", results["previous_profiles"])
+        analyze.side_effect = [current, (entries[::-1], rows, old[2])]
+        with self.assertRaisesRegex(ValueError, "order changed"):
+            evaluate(None, baseline=Path("old"))

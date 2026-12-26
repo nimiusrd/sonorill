@@ -102,6 +102,7 @@ class VersionsTest(unittest.TestCase):
         analyze.side_effect = [current, current]
         results = evaluate(None, clips=True, baseline=Path("previous"))
         self.assertTrue(results["identical_rankings"])
+        self.assertEqual(results["previous"]["default"], results["default"])
         self.assertEqual(results["key_comparison"]["common"], 5)
         analyze.side_effect = [current, (labels[::-1], reports, order)]
         with self.assertRaisesRegex(ValueError, "order changed"):

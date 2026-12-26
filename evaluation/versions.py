@@ -165,6 +165,7 @@ def evaluate(manifest, *, clips=False, baseline=None):
     if labels != old_labels:
         raise ValueError("recording order changed during comparison")
     result = calculate(labels, reports, rankings, old_reports)
+    result["previous"] = calculate(labels, old_reports, old_rankings)
     result["identical_rankings"] = rankings == old_rankings
     return result
 
