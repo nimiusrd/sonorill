@@ -1,0 +1,143 @@
+"""Rotations preserve frames, and unlabeled outputs never count as matches."""
+
+from contextlib import nullcontext
+import io
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+import wave
+
+from phase import adjacent_inputs, evaluate, guitar_inputs, loop_inputs, rotations, summarize
+
+
+def audio(frames, rate=4):
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setparams((2, 1, rate, 0, "NONE", "not compressed"))
+        wav.writeframes(bytes(v for i in range(frames) for v in (i, 255 - i)))
+    return buf.getvalue()
+
+
+def frames(blob):
+    with wave.open(io.BytesIO(blob), "rb") as wav:
+        assert (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) == (2, 1, 4)
+        data = wav.readframes(wav.getnframes())
+        return list(zip(data[::2], data[1::2], strict=True))
+
+
+class PhaseTests(unittest.TestCase):
+    def test_rotations_wrap_stereo_frames_without_rounding_loss(self):
+        data = audio(11)
+        with wave.open(io.BytesIO(data), "rb") as source:
+            source.setpos(4)
+            clips = list(rotations(source))
+            self.assertEqual(len(clips), 3)
+            for i, clip in zip((0, 3, 7), clips, strict=True):
+                self.assertEqual(frames(clip), frames(data)[i:] + frames(data)[:i])
+            for parts in (1, 9):
+                with self.assertRaisesRegex(ValueError, "distinct"):
+                    list(rotations(source, parts))
+        with wave.open(io.BytesIO(audio(2)), "rb") as source:
+            with self.assertRaises(ValueError):
+                list(rotations(source, 3))
+        with wave.open(io.BytesIO(data[:-1]), "rb") as source:
+            with self.assertRaisesRegex(ValueError, "truncated"):
+                list(rotations(source))
+
+    def test_duration_boundary_and_adjacent_positions(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            table = root / "keys.tsv"
+            table.write_text("key\twav\nC major\tp.wav\n", encoding="utf-8")
+            path = root / "p.wav"
+            path.write_bytes(audio(31))
+            self.assertEqual(len(list(loop_inputs(table, 4))), 4)
+            with self.assertRaisesRegex(ValueError, "8 seconds"):
+                list(adjacent_inputs(table))
+            path.write_bytes(audio(32))
+            self.assertEqual(list(loop_inputs(table, 3)), [])
+            excerpts = list(adjacent_inputs(table))
+            self.assertEqual(len(excerpts), 10)
+            for s in range(3, 8):
+                left, right = excerpts[2 * (s - 3): 2 * (s - 2)]
+                self.assertEqual(left[0], (f"{s}s", 2, "C major"))
+                self.assertEqual(left[0], right[0])
+                a, b = frames(left[1]), frames(right[1])
+                self.assertEqual((len(a), len(b)), (4 * s, 4 * s))
+                self.assertEqual(a[0][0], (7 - s) * 2)
+                self.assertEqual(a[4:], b[:-4])
+
+    def test_guitar_excerpt_moves_back_if_the_end_would_overrun(self):
+        class Archive:
+            @staticmethod
+            def read(_):
+                return audio(60)
+
+        corpus = (["04_sheet_comp"], Archive(), None)
+        with patch("phase.guitarset_source", return_value=nullcontext(corpus)), \
+                patch("phase.annotated_key", return_value="C major"):
+            inputs = list(guitar_inputs(None))
+            short = list(guitar_inputs(None, 3))
+            self.assertEqual([frames(blob)[0][0] for _, blob in short], [6, 10, 33, 37])
+            self.assertTrue(all(len(frames(blob)) == 12 for _, blob in short))
+            with self.assertRaises(ValueError):
+                list(guitar_inputs(None, 7))
+        self.assertTrue(all(k[0] == "held_out_players" for k, _ in inputs))
+        self.assertEqual([frames(data)[0][0] for _, data in inputs], [6, 10, 33, 29])
+
+    def test_misses_and_stable_wrong_keys_are_not_correct_pairs(self):
+        c, a, d = "C major", "A minor", "D major"
+        rows = [
+            (c, [(c, c), (c, a), (None, c)]),
+            (a, [(d, c), (d, c), (a, None)]),
+            (a, [(None, None), (None, None), (a, None)]),
+        ]
+        score = summarize(rows, True)
+        self.assertEqual(score["pairs"], 6)
+        self.assertEqual(score["anchor"]["current"]["unknown"], 1)
+        self.assertEqual(score["moved"]["previous"]["unknown"], 3)
+        self.assertEqual(score["current"], {
+            "available": 3, "agree": 2, "both_correct": 1, "relative_switches": 0,
+        })
+        self.assertEqual(score["common"]["previous"], {
+            "available": 2, "agree": 1, "both_correct": 0, "relative_switches": 1,
+        })
+        self.assertEqual(score["common"]["current"]["available"], 2)
+        self.assertNotIn("common", summarize(rows, False))
+
+    def test_groups_must_be_complete_and_share_an_anchor(self):
+        x = (("3s", 1, "A minor"), ("A minor", None))
+        y = (("4s", 1, "A minor"), (None, None))
+        with patch("phase.compare", side_effect=lambda items, _: iter(items)):
+            for bad in ([], [x], [x, y], [x, x, y]):
+                with self.assertRaises(ValueError):
+                    evaluate(bad, 2)
+            report = evaluate([x, x, y, y], 2)
+        self.assertEqual(report["3s"]["current"]["agree"], 1)
+        self.assertEqual(report["4s"]["current"]["available"], 0)
+        self.assertEqual(report["all"]["pairs"], 2)
+
+    def test_loop_cli_checks_confidence_and_chroma_even_when_the_key_is_unknown(self):
+        items = [(("clip", 1, "D minor"), b"input")] * 2
+        cli = Path("cli")
+        unknown = b'{"key":null,"key_confidence":0,"chroma":[1]}'
+        with patch("phase.subprocess.check_output", return_value=unknown) as run:
+            result = evaluate(items, 2, loop_cli=cli)["clip"]
+            run.assert_called_with([str(cli.resolve()), "--loop-key", "-"], input=b"input")
+            self.assertEqual(result["current"]["available"], 0)
+            self.assertEqual(result["current"]["agree"], 0)
+        for other in [unknown.replace(b"[1]", b"[0]"), unknown.replace(b":0", b":1")]:
+            with patch("phase.subprocess.check_output", side_effect=[unknown, other]):
+                with self.assertRaisesRegex(ValueError, "rotating"):
+                    evaluate(items, 2, loop_cli=cli)
+
+    def test_loop_comparison_matches_the_same_baseline_order(self):
+        items = [(("clip", 2, "D minor"), b"a"), (("clip", 2, "D minor"), b"b")]
+        reports = [{"key": "F major"}, {"key": "D minor"}]
+        with patch("phase.analyze", return_value=([], reports, {})) as run, \
+             patch("phase.subprocess.check_output", return_value=b'{"key":"D minor"}'):
+            result = evaluate(items, 2, Path("old"), loop_cli=Path("cli"))["clip"]
+        run.assert_called_once_with(tuple(items), executable=Path("old"))
+        self.assertEqual(result["current"]["both_correct"], 1)
+        self.assertEqual(result["previous"]["relative_switches"], 1)

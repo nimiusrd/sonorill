@@ -53,6 +53,17 @@ class DifferentWorkTests(unittest.TestCase):
         self.assertEqual(result["top1_changes"]["sound_vs_default"]["gained"], 6)
         self.assertEqual(result["profiles"]["sound"]["queries"]["top1"], 1)
 
+    def test_top_five_changes_count_movement_across_the_cutoff_only(self):
+        entries = [Entry(str(i), str(i // 2), "g") for i in range(8)]
+        misses = [2, 3, 4, 5, 6]
+        old = {"default": [misses + [1], [0] + misses] + [[] for _ in range(6)]}
+        new = {"default": [misses[:4] + [1, 6], misses + [0]] + [[] for _ in range(6)]}
+        result = score(entries, new, previous=old)
+        delta = result["hit5_changes"]["default"]
+        self.assertEqual((delta["gained"], delta["lost"], delta["lift"]), (1, 1, 0))
+        self.assertEqual(result["top1_changes"]["default"]["gained"], 0)
+        self.assertEqual(result["top1_changes"]["default"]["lost"], 1)
+
     def test_chance_matches_all_possible_relevance_orders(self):
         for n in (5, 7):
             for r in range(1, n + 1):
@@ -122,6 +133,11 @@ class DifferentWorkTests(unittest.TestCase):
         self.assertTrue(other_player(rows[0], rows[1].gallery))
         self.assertFalse(other_player(rows[0], rows[2].gallery))
         self.assertFalse(other_player(rows[0], rows[3].gallery))
+        self.assertTrue(other_player(rows[0], rows[3].gallery, cross_role=True))
+        self.assertFalse(other_player(rows[0], rows[1].gallery, cross_role=True))
+        self.assertFalse(other_player(rows[0], ("00", "solo", 1), cross_role=True))
+        with self.assertRaisesRegex(ValueError, "GuitarSet"):
+            evaluate(None, cross_role=True)
 
     def test_missing_tempo_cannot_match(self):
         tempos = [{"bpm": bpm} for bpm in [100, 75, 130, None]]

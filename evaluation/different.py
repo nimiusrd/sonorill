@@ -61,9 +61,9 @@ def guitar_labels(names):
     return rows
 
 
-def other_player(query, gallery):
+def other_player(query, gallery, *, cross_role=False):
     player, role, _ = query.gallery
-    return gallery[0] != player and gallery[1] == role
+    return gallery[0] != player and (gallery[1] != role) == cross_role
 
 
 def metrics(flags, relevant):
@@ -166,12 +166,12 @@ def held_out(entries, guitarset):
     return {i for i, e in enumerate(entries) if e.work in reserved}
 
 
-def top1_change(before, after):
+def hit_change(before, after, metric):
     """Count paired trial changes, then compute the query-weighted lift."""
     gains = losses = 0
     by_label = defaultdict(list)
     for q, new in after.items():
-        differences = [b["top1"] - a["top1"] for a, b in zip(before[q], new, strict=True)]
+        differences = [b[metric] - a[metric] for a, b in zip(before[q], new, strict=True)]
         gains += differences.count(1)
         losses += differences.count(-1)
         by_label[q.label].append(mean(differences))
@@ -247,11 +247,13 @@ def score(entries, rankings, accept=None, permutations=0, *, previous=None,
     }
     if previous:
         result["previous_profiles"] = {p: summarize(v, reference) for p, v in prior.items()}
-        result["top1_changes"] = {
-            p: top1_change(prior[p], rows[p]) for p in rankings if p in prior
-        }
-        if "sound" in rankings and "default" in prior:
-            result["top1_changes"]["sound_vs_default"] = top1_change(prior["default"], rows["sound"])
+        for metric in ("top1", "hit5"):
+            changes = {
+                p: hit_change(prior[p], rows[p], metric) for p in rankings if p in prior
+            }
+            if "sound" in rankings and "default" in prior:
+                changes["sound_vs_default"] = hit_change(prior["default"], rows["sound"], metric)
+            result[f"{metric}_changes"] = changes
     if permutations:
         result["shuffled_top1_hits"] = shuffled_hits(entries, first, permutations)
     return result
@@ -305,7 +307,9 @@ def by_work(entries, rankings, query_gallery):
 
 
 def evaluate(source, guitarset=False, *, baseline=None, permutations=0, splits=False,
-             query_gallery=None):
+             query_gallery=None, cross_role=False):
+    if cross_role and not guitarset:
+        raise ValueError("cross_role requires GuitarSet")
     if guitarset and query_gallery is not None:
         raise ValueError("select a query gallery only for a local manifest")
 
@@ -318,6 +322,7 @@ def evaluate(source, guitarset=False, *, baseline=None, permutations=0, splits=F
             return analyze(items, executable=executable)
 
     files = None if guitarset else local_entries(source)
+
     def profiles(reports, order):
         data = {p: order[p] for p in PROFILES if p in order}
         data["tempo_only"] = tempo_only(reports)
@@ -339,12 +344,17 @@ def evaluate(source, guitarset=False, *, baseline=None, permutations=0, splits=F
             _, previous, pooled["previous_ungrouped"] = by_work(entries, previous, query_gallery)
         entries, current, pooled["ungrouped"] = by_work(entries, current, query_gallery)
 
+    def accept(query, gallery):
+        return other_player(query, gallery, cross_role=cross_role)
+
     def measure(queries=None, pool=None, shuffles=0):
-        return score(entries, current, other_player if guitarset else None, shuffles,
+        return score(entries, current, accept if guitarset else None, shuffles,
                      previous=previous, query_ids=queries, pool_ids=pool)
 
     result = measure(shuffles=permutations)
     result.update(pooled)
+    if guitarset:
+        result["cross_role"] = cross_role
     if baseline is not None:
         result["identical_rankings"] = old_rankings == rankings
     if splits:
@@ -364,10 +374,12 @@ if __name__ == "__main__":
     parser.add_argument("--permutations", type=int, default=0, help="shuffle labels by work")
     parser.add_argument("--splits", action="store_true",
                         help="also restrict queries and galleries by player or work")
+    parser.add_argument("--cross-role", action="store_true",
+                        help="search GuitarSet solos against accompaniment and vice versa")
     parser.add_argument("--query-gallery",
                         help="query one local gallery against all recordings, keeping one hit per work")
     args = parser.parse_args()
     result = evaluate(args.source, args.corpus == "guitarset",
                       baseline=args.baseline, permutations=args.permutations, splits=args.splits,
-                      query_gallery=args.query_gallery)
+                      query_gallery=args.query_gallery, cross_role=args.cross_role)
     print(json.dumps(result, indent=2, allow_nan=False))

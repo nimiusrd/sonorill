@@ -1,0 +1,178 @@
+"""Compare key estimates after rotating loops or moving a labeled excerpt by a second."""
+
+import argparse
+from collections import defaultdict
+import io
+from itertools import batched
+import json
+from pathlib import Path
+import subprocess
+import wave
+
+from benchmark import HELD_OUT_PLAYERS, analyze, clip_bytes, guitarset_source
+from modes import annotated_key, breakdown, compare, labeled_files, relation
+
+
+def rotations(source, divisions=3):
+    """One full cycle per start. Rotate whole frames, keeping all channels together."""
+    frames = source.getnframes()
+    if not 2 <= divisions <= min(frames, 8):
+        raise ValueError("need 2 to 8 distinct start frames")
+    size = source.getsampwidth() * source.getnchannels()
+    source.rewind()
+    data = source.readframes(frames)
+    if len(data) != frames * size:
+        raise ValueError("truncated loop")
+    for i in range(divisions):
+        boundary = frames * i // divisions * size
+        output = io.BytesIO()
+        with wave.open(output, "wb") as target:
+            target.setparams(source.getparams())
+            target.writeframes(data[boundary:] + data[:boundary])
+        yield output.getvalue()
+
+
+def loop_inputs(manifest, divisions):
+    for (number, ref), path in labeled_files(manifest):
+        with wave.open(str(path), "rb") as source:
+            if source.getnframes() < 8 * source.getframerate():
+                for clip in rotations(source, divisions):
+                    yield ("under_8s", number, ref), clip
+
+
+def adjacent_inputs(manifest):
+    """Use the same recordings for every duration. Center the union of each pair."""
+    for (number, ref), path in labeled_files(manifest):
+        with wave.open(str(path), "rb") as source:
+            rate = source.getframerate()
+            n = source.getnframes()
+            if n < 8 * rate:
+                raise ValueError("need at least 8 seconds per recording")
+            for seconds in range(3, 8):
+                start = (n - (seconds + 1) * rate) // 2
+                for offset in (start, start + rate):
+                    yield (f"{seconds}s", number, ref), clip_bytes(source, offset, seconds * rate)
+
+
+def guitar_inputs(root, seconds=6):
+    if not 2 <= seconds <= 6:
+        raise ValueError("GuitarSet supports durations of 2 through 6 seconds")
+    with guitarset_source(root) as (names, audio, labels):
+        for name in names:
+            key = annotated_key(labels, name)
+            split = "held_out_players" if name[:2] in HELD_OUT_PLAYERS else "other_players"
+            with wave.open(io.BytesIO(audio.read(name + "_mic.wav")), "rb") as source:
+                rate = source.getframerate()
+                n = source.getnframes()
+                for pct in (10, 55):
+                    start = n * pct // 100
+                    # Preserve the original anchor for the shortest recordings.
+                    stop = n - seconds * rate
+                    shift = rate if start + rate <= stop else -rate
+                    if start > stop or not 0 <= start + shift <= stop:
+                        raise ValueError("recording is too short for shifted GuitarSet excerpts")
+                    for offset in (start, start + shift):
+                        yield (split, (name, pct), key), clip_bytes(source, offset, seconds * rate)
+
+
+def pair_outcomes(rows, column):
+    """Compare each later start with the first. Missing keys can never agree."""
+    for ref, versions in rows:
+        anchor = versions[0][column]
+        for entry in versions[1:]:
+            other = entry[column]
+            if anchor is None or other is None:
+                yield None
+            elif anchor == other == ref:
+                yield "both_correct"
+            else:
+                yield relation(anchor, other)
+
+
+def pair_counts(outcomes):
+    known = [v for v in outcomes if v is not None]
+    return {
+        "available": len(known),
+        "agree": known.count("exact") + known.count("both_correct"),
+        "both_correct": known.count("both_correct"),
+        "relative_switches": known.count("relative"),
+    }
+
+
+def summarize(rows, baseline):
+    anchors = [(ref, *versions[0]) for ref, versions in rows]
+    moved = [(ref, *entry) for ref, versions in rows for entry in versions[1:]]
+    values = list(pair_outcomes(rows, 0))
+    result = {
+        "anchor": breakdown(anchors, baseline),
+        "moved": breakdown(moved, baseline),
+        "pairs": len(values), "current": pair_counts(values),
+    }
+    if baseline:
+        previous = list(pair_outcomes(rows, 1))
+        common = [(a, b) for a, b in zip(previous, values, strict=True)
+                  if a is not None and b is not None]
+        result.update(previous=pair_counts(previous), common={
+            "previous": pair_counts(a for a, _ in common),
+            "current": pair_counts(b for _, b in common),
+        })
+    return result
+
+
+def loop_comparison(items, size, cli, baseline):
+    """Check the entire JSON output, including the distribution and confidence."""
+    for batch in batched(items, size):
+        previous = [None] * len(batch)
+        if baseline:
+            _, reports, _ = analyze(batch, executable=baseline)
+            previous = [report["key"] for report in reports]
+        anchor = None
+        for (label, clip), old_key in zip(batch, previous, strict=True):
+            report = json.loads(subprocess.check_output([str(cli.resolve()), "--loop-key", "-"], input=clip))
+            if anchor is None:
+                anchor = report
+            elif report != anchor:
+                raise ValueError("rotating a complete cycle changed the loop analysis")
+            yield label, (report["key"], old_key)
+
+
+def evaluate(items, size, baseline=None, *, loop_cli=None):
+    groups = defaultdict(list)
+    estimates = (loop_comparison(items, size, loop_cli, baseline)
+                 if loop_cli else compare(items, baseline))
+    for batch in batched(estimates, size):
+        label = batch[0][0]
+        if len(batch) != size or any(other != label for other, _ in batch):
+            raise ValueError("incomplete or misaligned comparison")
+        group, _, ref = label
+        groups[group].append((ref, [keys for _, keys in batch]))
+    if not groups:
+        raise ValueError("no eligible inputs")
+    result = {k: summarize(rows, baseline) for k, rows in groups.items()}
+    if len(groups) > 1:
+        result["all"] = summarize([row for rows in groups.values() for row in rows], baseline)
+    return result
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("corpus", choices=("loops", "adjacent", "guitarset"))
+    parser.add_argument("source", type=Path, help="key/wav TSV or GuitarSet directory")
+    parser.add_argument("--seconds", type=int, choices=range(2, 7), help="GuitarSet duration (default 6)")
+    parser.add_argument("--divisions", type=int, choices=range(2, 9), help="loop starts (default 3)")
+    parser.add_argument("--loop-cli", type=Path, help="also check invariant --loop-key output with this CLI")
+    parser.add_argument("--baseline", type=Path, help="earlier examples/evaluate binary")
+    args = parser.parse_args()
+    if args.seconds is not None and args.corpus != "guitarset":
+        parser.error("--seconds applies only to guitarset")
+    if args.corpus == "loops":
+        size = args.divisions or 3
+        items = loop_inputs(args.source, size)
+    else:
+        if args.divisions is not None or args.loop_cli:
+            parser.error("--divisions and --loop-cli apply only to loops")
+        size = 2
+        items = (guitar_inputs(args.source, args.seconds or 6) if args.corpus == "guitarset"
+                 else adjacent_inputs(args.source))
+    result = evaluate(items, size, args.baseline, loop_cli=args.loop_cli)
+    print(json.dumps(result, indent=2, allow_nan=False))

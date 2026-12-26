@@ -30,6 +30,13 @@ class StabilityTest(unittest.TestCase):
                 with wave.open(io.BytesIO(data), "rb") as clip:
                     self.assertEqual(clip.getnframes(), 48000)
                     self.assertEqual(clip.readframes(1)[0], start)
+            shifted = list(shifted_clips([path], 6, (28, 73)))
+            for (_, data), start in zip(shifted, [16, 17, 43, 44], strict=True):
+                with wave.open(io.BytesIO(data), "rb") as clip:
+                    self.assertEqual(clip.readframes(1)[0], start)
+            for invalid in [(-1, 73), (10,), (60, 60), (73, 28), (30, 89), (0, 100)]:
+                with self.assertRaises(ValueError):
+                    list(shifted_clips([path], 6, invalid))
             for seconds in (0, 21):
                 with self.assertRaisesRegex(ValueError, "1 to 20"):
                     list(shifted_clips([path], seconds))

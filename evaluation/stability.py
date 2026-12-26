@@ -12,10 +12,17 @@ from modes import relation
 from versions import recordings
 
 
-def shifted_clips(paths, seconds=20):
-    # On a 60 s recording, 20 s remain after the later 65% + 1 s offset.
+DEFAULT_STARTS = (20, 65)
+
+
+def shifted_clips(paths, seconds=20, starts=DEFAULT_STARTS):
     if not 1 <= seconds <= 20:
         raise ValueError("expected an excerpt of 1 to 20 seconds")
+    if len(starts) != 2 or not 0 <= starts[0] < starts[1] < 100:
+        raise ValueError("expected two increasing start percentages between 0 and 99")
+    # Keep the same set of qualifying recordings even for custom starts.
+    if (100 - starts[1]) * 60 < (seconds + 1) * 100:
+        raise ValueError("second excerpt and its shift must fit on a 60 s recording")
     seen = set()
     for path in paths:
         with wave.open(str(path), "rb") as stream:
@@ -24,7 +31,7 @@ def shifted_clips(paths, seconds=20):
             if length < 60 * rate:
                 continue
             clips = [clip_bytes(stream, length * percent // 100 + shift, seconds * rate)
-                     for percent in (20, 65) for shift in (0, rate)]
+                     for percent in starts for shift in (0, rate)]
         identity = tuple(hashlib.sha256(clip).digest() for clip in clips)
         if identity not in seen:
             seen.add(identity)
@@ -81,18 +88,19 @@ def summarize(reports, previous=None):
             "relative_switches": relative, "thresholds": rows}
 
 
-def evaluate(paths, baseline=None, *, seconds=20):
+def evaluate(paths, baseline=None, *, seconds=20, starts=DEFAULT_STARTS):
     current, previous = [], []
     runs = [(current, None)]
     if baseline is not None:
         runs.append((previous, baseline))
     # Bound memory and the cost of the evaluation adapter's unused rankings.
     # Send exactly the same bytes to both processes.
-    for batch in batched(shifted_clips(paths, seconds), 32):
+    for batch in batched(shifted_clips(paths, seconds, starts), 32):
         for output, executable in runs:
             _, reports, _ = analyze(batch, executable=executable)
             output.extend({"key": r["key"], "key_conf": r["key_conf"]} for r in reports)
-    return {"seconds": seconds, **summarize(current, previous if baseline is not None else None)}
+    return {"seconds": seconds, "starts_percent": list(starts),
+            **summarize(current, previous if baseline is not None else None)}
 
 
 if __name__ == "__main__":
@@ -101,9 +109,12 @@ if __name__ == "__main__":
     parser.add_argument("--baseline", type=Path, help="path to an earlier examples/evaluate binary")
     parser.add_argument("--seconds", type=int, default=20, choices=range(1, 21),
                         help="excerpt length at each offset (default 20)")
+    parser.add_argument("--starts", type=int, nargs=2, default=DEFAULT_STARTS, metavar=("FIRST", "SECOND"),
+                        help="two start positions in percent (default 20 65)")
     args = parser.parse_args()
     if args.source.is_dir():
         paths = sorted(p for p in args.source.rglob("*") if p.is_file() and p.suffix.lower() == ".wav")
     else:
         paths = [path for _, path in recordings(args.source)]
-    print(json.dumps(evaluate(paths, args.baseline, seconds=args.seconds), indent=2, allow_nan=False))
+    result = evaluate(paths, args.baseline, seconds=args.seconds, starts=args.starts)
+    print(json.dumps(result, indent=2, allow_nan=False))
