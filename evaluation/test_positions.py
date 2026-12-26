@@ -81,10 +81,30 @@ class PositionTests(unittest.TestCase):
             evaluate(None, cross_role=True)
         with self.assertRaisesRegex(ValueError, "duplicate"):
             evaluate(None, starts=[10, 10], guitarset=True)
-        files = [(Entry(1, 0, 1), None), (Entry(2, 0, 2), None)]
-        with patch("positions.local_entries", return_value=files):
-            with self.assertRaisesRegex(ValueError, "one gallery"):
-                evaluate(None)
+
+    def test_local_galleries_score_other_works_even_when_versions_change_label(self):
+        entries = [Entry(i, (i + gallery) % 2, gallery) for gallery in range(2) for i in range(6)]
+        files = [(entry, None) for entry in entries]
+
+        def run(items, collect, executable):
+            def predict(q, pool):
+                seed = entries[q % len(entries)]
+                self.assertEqual(len(pool), 5)
+                self.assertEqual(len({entries[i].gallery for i in pool}), 1)
+                self.assertNotIn(seed.work, {entries[i].work for i in pool})
+                return {name: (pool, pool) for name in ("default", "sound", "style")}
+
+            return collect(entries * 5, predict)
+
+        with patch("positions.local_entries", return_value=files), \
+                patch("positions.with_ranker", side_effect=run):
+            result = evaluate(None, starts=[15, 60])
+        score = result["all"]["default"]["ordinary"]
+        self.assertEqual(result["works"], 6)
+        self.assertEqual(score["queries"], 24)
+        self.assertEqual(score["trials"], 96)
+        # Two matches in the recording's own gallery and three in the other.
+        self.assertEqual(score["relevant"]["total"], 12 * 4 * 5)
 
     def test_disjoint_work_splits_do_not_depend_on_input_order(self):
         entries = [Entry(i, i // 2, 0) for i in range(12)]

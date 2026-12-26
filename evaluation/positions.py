@@ -84,6 +84,11 @@ def groups(entries, splits, guitarset=False):
 
 
 def rankings(entries, predict, originals, positions, *, splits=False, guitarset=False, cross_role=False):
+    """Count each eligible query/gallery pair once at each position.
+
+    A work may have one recording in each gallery. Filtering by work
+    before ranking keeps all its versions out of every candidate pool.
+    """
     if entries != originals * (1 + positions):
         raise ValueError("unaligned full and excerpt queries")
     n = len(originals)
@@ -184,8 +189,6 @@ def evaluate(source, *, seconds=None, starts=(20, 28, 65, 73), splits=False, exe
     else:
         files = local_entries(source)
         originals = [entry for entry, _ in files]
-        if len({entry.gallery for entry in originals}) != 1:
-            raise ValueError("provide one gallery with one recording per work")
         scores = run(originals, lambda: inputs(files, seconds, starts))
     return {
         "seconds": seconds, "works": len({e.work for e in originals}),
@@ -196,7 +199,7 @@ def evaluate(source, *, seconds=None, starts=(20, 28, 65, 73), splits=False, exe
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", type=Path, help="single-gallery work/label/gallery/wav TSV or GuitarSet directory")
+    parser.add_argument("source", type=Path, help="work/label/gallery/wav TSV or GuitarSet directory")
     parser.add_argument("--guitarset", action="store_true", help="search other guitarists playing different works")
     parser.add_argument("--cross-role", action="store_true", help="compare solos and accompaniment")
     parser.add_argument("--seconds", type=int, help="query length (default 6 s, or 2 s for GuitarSet)")
