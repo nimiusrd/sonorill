@@ -9,7 +9,7 @@ from unittest.mock import patch
 import wave
 
 from phase import (
-    adjacent_inputs, evaluate, four_bar_clips, guitar_inputs, loop_inputs, rotations, summarize,
+    adjacent_inputs, bar_clips, evaluate, guitar_inputs, loop_inputs, rotations, summarize,
 )
 
 
@@ -34,14 +34,27 @@ class PhaseTests(unittest.TestCase):
                                          "beat_units": 4}} for i in range(48)]
         original = audio(97)
         with wave.open(io.BytesIO(original), "rb") as source:
-            clips = list(four_bar_clips(source, beats))
+            clips = list(bar_clips(source, beats))
             self.assertEqual([len(frames(c)) for c in clips], [32, 32, 33])
             self.assertEqual([x for c in clips for x in frames(c)], frames(original))
             with self.assertRaisesRegex(ValueError, "bars"):
-                list(four_bar_clips(source, beats[:-1]))
+                list(bar_clips(source, beats[:-1]))
             beats[16]["time"] = beats[15]["time"]
             with self.assertRaisesRegex(ValueError, "unordered"):
-                list(four_bar_clips(source, beats))
+                list(bar_clips(source, beats))
+
+    def test_bar_offsets_shift_the_music_instead_of_rotating_the_same_clip(self):
+        beats = [{"time": i / 2, "value": {"position": i % 4 + 1, "num_beats": 4,
+                                         "beat_units": 4}} for i in range(48)]
+        original = audio(97)
+        with wave.open(io.BytesIO(original), "rb") as source:
+            shifted = list(bar_clips(source, beats, offset=2))
+            self.assertEqual([frames(c) for c in shifted], [frames(original)[16:48], frames(original)[48:80]])
+            long, = bar_clips(source, beats, bars=8, offset=4)
+            self.assertEqual(frames(long), frames(original)[32:])
+            for width, start in ((2, 0), (4, -1), (4, 4), (8, 5)):
+                with self.assertRaisesRegex(ValueError, "offset"):
+                    list(bar_clips(source, beats, bars=width, offset=start))
 
     def test_one_second_mode_changes_are_separate_from_relative_keys(self):
         c = "C major"

@@ -16,8 +16,8 @@ DEFAULT_STARTS = (20, 65)
 
 
 def shifted_clips(paths, seconds=20, starts=DEFAULT_STARTS):
-    if not 1 <= seconds <= 20:
-        raise ValueError("expected an excerpt of 1 to 20 seconds")
+    if seconds < 1:
+        raise ValueError("expected at least one second")
     if len(starts) != 2 or not 0 <= starts[0] < starts[1] < 100:
         raise ValueError("expected two increasing start percentages between 0 and 99")
     # Keep the same set of qualifying recordings even for custom starts.
@@ -116,8 +116,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="WAV directory or versions.py manifest")
     parser.add_argument("--baseline", type=Path, help="path to an earlier examples/evaluate binary")
-    parser.add_argument("--seconds", type=int, default=20, choices=range(1, 21),
-                        help="excerpt length at each offset (default 20)")
+    parser.add_argument("--seconds", type=int, default=20,
+                        help="excerpt length at each offset, including the shift must fit in 60 s (default 20)")
     parser.add_argument("--starts", type=int, nargs=2, default=DEFAULT_STARTS, metavar=("FIRST", "SECOND"),
                         help="two start positions in percent (default 20 65)")
     args = parser.parse_args()

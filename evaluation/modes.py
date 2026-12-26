@@ -46,14 +46,25 @@ def predicted_modes(keys):
     return {k: freq[k] for k in ("major", "minor", "unknown")}
 
 
+def tonic_counts(current, previous=None):
+    """A parallel key has the right tonic. Keep this separate from exclusive outcomes."""
+    correct = ("exact", "parallel")
+    result = {"current": sum(outcome in correct for outcome in current)}
+    if previous is not None:
+        pairs = [(a in correct, b in correct) for a, b in zip(previous, current, strict=True)]
+        result.update(previous=sum(a for a, _ in pairs),
+                      gained=pairs.count((False, True)), lost=pairs.count((True, False)))
+    return result
+
+
 def breakdown(records, baseline):
     """Keep abstentions in the overall denominator, then compare identical eligible inputs."""
     current = [relation(ref, key) for ref, key, _ in records]
-    result = {"n": len(records), "current": counts(current)}
+    previous = [relation(ref, old) for ref, _, old in records] if baseline else None
+    result = {"n": len(records), "current": counts(current), "tonic": tonic_counts(current, previous)}
     result["predicted_modes"] = {"current": predicted_modes(k for _, k, _ in records)}
-    if baseline:
+    if previous is not None:
         result["predicted_modes"]["previous"] = predicted_modes(k for _, _, k in records)
-        previous = [relation(ref, old) for ref, _, old in records]
         pairs = list(zip(previous, current, strict=True))
         result["gained_exact"] = sum(a != "exact" and b == "exact" for a, b in pairs)
         result["lost_exact"] = sum(a == "exact" and b != "exact" for a, b in pairs)
@@ -66,6 +77,7 @@ def breakdown(records, baseline):
         common = [(a, b) for a, b in pairs if "unknown" not in (a, b)]
         result.update(previous=counts(previous), common={
             "n": len(common),
+            "tonic": tonic_counts([b for _, b in common], [a for a, _ in common]),
             "previous": counts(a for a, _ in common),
             "current": counts(b for _, b in common),
             "relative_to_exact": common.count(("relative", "exact")),

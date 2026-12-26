@@ -155,6 +155,39 @@ struct Evidence<'a> {
 }
 
 impl Evidence<'_> {
+    // The scale profiles compress differences in level. Restore some
+    // evidence for the tonal center, equally for both modes of a root.
+    fn tonic_support(self, chroma: &[f64; 12]) -> [f64; 12] {
+        if self.profile == KeyProfile::Loop {
+            // There is no cadence at the seam. A frequent bass note can
+            // belong to another chord, so also look for its triad over
+            // the cycle. Pool both thirds and count the root twice.
+            let bass = self.signal.bass.iter().sum::<f64>();
+            let all = self.signal.roots.iter().sum::<f64>();
+            if bass == 0.0 || all == 0.0 {
+                return [0.0; 12];
+            }
+            return std::array::from_fn(|i| {
+                let note = |n: usize| self.signal.roots[(i + n) % 12];
+                let triad = (2.0 * note(0) + note(3) + note(4) + note(7)) / (4.0 * all);
+                let support = (triad * self.signal.bass[i] / bass).sqrt();
+                (0.25 * (support - 1.0 / 12.0)).min(0.0625)
+            });
+        }
+
+        // A short excerpt can end anywhere in a progression. Fade in
+        // over six seconds and split the vote with the entire recording.
+        let context = ((self.seconds - 20.0) / 6.0).clamp(0.0, 1.0);
+        let tail = self.signal.ending.iter().sum::<f64>();
+        if context == 0.0 || tail == 0.0 {
+            return [0.0; 12];
+        }
+        std::array::from_fn(|i| {
+            let prominence = 0.5 * (self.signal.ending[i] / tail + chroma[i]);
+            context * (0.375 * (prominence - 1.0 / 12.0)).min(0.1)
+        })
+    }
+
     // Signed support for major over minor at an already selected tonic.
     // Do not change the competition between roots (including relative keys).
     fn parallel_support(self, chroma: &[f64; 12], root: usize) -> f64 {
@@ -541,7 +574,7 @@ const MINOR: [f64; 12] = [3.75, 0.0, 2.0, 3.0, 0.0, 2.0, 0.0, 3.5, 2.0, 0.0, 1.5
 // The cut in a cycle has no cadential meaning. Favor a recurring tonic
 // and fifth in major, or the minor third and flat seventh in minor.
 // Allow a flat seventh in major riffs and allow a raised seventh in minor.
-const LOOP_MAJOR: [f64; 12] = [5.0, 0.0, 2.0, 0.0, 3.0, 2.0, 0.0, 4.0, 0.0, 1.5, 1.5, 2.0];
+const LOOP_MAJOR: [f64; 12] = [5.0, 0.0, 2.0, 0.0, 3.0, 2.0, 0.0, 4.0, 0.0, 1.5, 1.25, 2.0];
 const LOOP_MINOR: [f64; 12] = [5.0, 0.0, 1.5, 3.5, 0.0, 2.0, 0.0, 3.0, 1.5, 0.0, 2.5, 0.5];
 
 fn centered(values: &[f64; 12]) -> ([f64; 12], f64) {
@@ -616,6 +649,10 @@ fn estimate_key(chroma: &[f64; 12], audio: Option<Evidence<'_>>) -> Option<(Key,
             }
             signal.partial.refine(&mut major, &mut minor, audio.seconds);
         }
+        for (i, support) in audio.tonic_support(chroma).into_iter().enumerate() {
+            major[i] += support;
+            minor[i] += support;
+        }
     }
 
     let mut winner = None;
@@ -671,6 +708,66 @@ fn estimate_key(chroma: &[f64; 12], audio: Option<Evidence<'_>>) -> Option<(Key,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_tonic_votes_gradually_and_only_for_recordings() {
+        let mut chroma = [0.0; 12];
+        chroma[0] = 0.5;
+        chroma[2] = 0.25;
+        chroma[7] = 0.25;
+        let mut signal = ChromaAccumulator::default();
+        let votes = |s: &ChromaAccumulator, seconds, profile| {
+            Evidence {
+                signal: s,
+                seconds,
+                profile,
+            }
+            .tonic_support(&chroma)
+        };
+        use KeyProfile::{Loop, Recording};
+        assert_eq!(votes(&signal, 30.0, Recording), [0.0; 12]);
+        signal.ending[7] = 1.0;
+        assert_eq!(votes(&signal, 20.0, Recording), [0.0; 12]);
+        assert_eq!(votes(&signal, 30.0, Loop), [0.0; 12]);
+        let full = votes(&signal, 26.0, Recording);
+        assert_eq!(full[7], 0.1);
+        assert!(full[7] > full[0] && full[0] > full[2]);
+        assert!(full[1] < 0.0);
+        assert_eq!(votes(&signal, 23.0, Recording), full.map(|v| v / 2.0));
+        signal.ending[7] = 16.0;
+        assert_eq!(votes(&signal, 120.0, Recording), full);
+    }
+
+    #[test]
+    fn loop_tonics_combine_bass_and_triad_support_in_every_transposition() {
+        for i in 0..12 {
+            let mut signal = ChromaAccumulator::default();
+            let pitch = |n: usize| (i + n) % 12;
+            let votes = |s: &ChromaAccumulator| {
+                Evidence {
+                    signal: s,
+                    seconds: 30.0,
+                    profile: KeyProfile::Loop,
+                }
+                .tonic_support(&[0.0; 12])
+            };
+            signal.bass[i] = 1.0;
+            signal.bass[pitch(7)] = 1.0;
+            assert_eq!(votes(&signal), [0.0; 12]);
+            // Equally frequent bass notes, only the first has a triad.
+            signal.roots[i] = 1.0;
+            signal.roots[pitch(7)] = 1.0;
+            signal.roots[pitch(3)] = 1.0;
+            let minor = votes(&signal);
+            assert_eq!(minor[i], 0.0625);
+            assert!(minor[i] > minor[pitch(7)]);
+            assert!(minor[pitch(3)] < 0.0);
+            signal.roots.swap(pitch(3), pitch(4));
+            signal.ending[pitch(7)] = 100.0;
+            signal.bass = signal.bass.map(|x| x * 4.0);
+            assert_eq!(votes(&signal), minor);
+        }
+    }
 
     #[test]
     fn a_resolution_requires_an_established_tonic_and_an_increase_near_the_end() {

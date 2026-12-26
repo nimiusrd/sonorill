@@ -37,9 +37,16 @@ class StabilityTest(unittest.TestCase):
             for invalid in [(-1, 73), (10,), (60, 60), (73, 28), (30, 89), (0, 100)]:
                 with self.assertRaises(ValueError):
                     list(shifted_clips([path], 6, invalid))
-            for seconds in (0, 21):
-                with self.assertRaisesRegex(ValueError, "1 to 20"):
-                    list(shifted_clips([path], seconds))
+            longer = list(shifted_clips([path], 30, (10, 45)))
+            self.assertEqual(len(longer), 4)
+            for (_, data), start in zip(longer, [6, 7, 27, 28], strict=True):
+                with wave.open(io.BytesIO(data), "rb") as clip:
+                    self.assertEqual(clip.getnframes(), 30 * 8000)
+                    self.assertEqual(clip.readframes(1)[0], start)
+            with self.assertRaisesRegex(ValueError, "at least one"):
+                list(shifted_clips([path], 0))
+            with self.assertRaisesRegex(ValueError, "must fit"):
+                list(shifted_clips([path], 21))
 
     def test_relative_switches_keep_only_jointly_available_pairs_in_common(self):
         def make(keys):

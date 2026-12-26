@@ -48,6 +48,19 @@ class ModeTests(unittest.TestCase):
         self.assertEqual(result["current"]["exact"], 0)
         self.assertEqual(result["predicted_modes"]["current"], {"major": 2, "minor": 1, "unknown": 1})
 
+    def test_tonic_counts_include_parallel_keys_and_separate_changes_in_coverage(self):
+        a, m, c = "A major", "A minor", "C major"
+        rows = [(a, m, a), (a, a, m), (a, c, a), (a, m, c), (a, m, None),
+                (a, None, a), (a, a, None), (a, None, None)]
+        result = summary(rows, True)["major"]
+        self.assertEqual(result["tonic"], {"previous": 4, "current": 5, "gained": 3, "lost": 2})
+        self.assertEqual(result["common"]["tonic"],
+                         {"previous": 3, "current": 3, "gained": 1, "lost": 1})
+        self.assertEqual(sum(result["current"].values()), len(rows))
+        self.assertEqual(summary(rows, False)["major"]["tonic"], {"current": 5})
+        empty = summary([], True)["minor"]
+        self.assertEqual(empty["common"]["tonic"], dict(previous=0, current=0, gained=0, lost=0))
+
     def test_parallel_repairs_do_not_include_abstentions_or_tonic_changes(self):
         a, m = "A major", "A minor"
         rows = [(a, m, a), (a, a, m), (a, a, m), (a, None, m), (a, m, "C major"),

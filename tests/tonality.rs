@@ -459,6 +459,22 @@ fn loop_tones(notes: &[u8], frames: usize) -> Vec<f32> {
 }
 
 #[test]
+fn the_bass_grounds_extended_chords_in_spite_of_a_prominent_upper_triad() {
+    for (i, &tonic) in PITCH_CLASSES.iter().enumerate() {
+        for (notes, mode) in [
+            ([0, 4, 7, 10, 21], Mode::Major),
+            ([0, 3, 7, 9, 14], Mode::Minor),
+        ] {
+            let mut pcm = loop_tones(&notes.map(|n| 48 + i as u8 + n), 11_025);
+            let original = Tonality::from_loop(11_025, 1, &pcm).unwrap();
+            assert_eq!(original.key, Some(Key { tonic, mode }), "{original:?}");
+            pcm.rotate_left(4_737);
+            assert_eq!(Tonality::from_loop(11_025, 1, &pcm).unwrap(), original);
+        }
+    }
+}
+
+#[test]
 fn parallel_loop_keys_keep_their_mode_across_transpositions_and_cuts() {
     for (i, &tonic) in PITCH_CLASSES.iter().enumerate() {
         let c = 48 + i as u8;

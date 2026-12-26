@@ -42,8 +42,10 @@ def loop_inputs(manifest, divisions, *, include_long=False):
                     yield (group, number, ref), clip
 
 
-def four_bar_clips(source, beats):
-    """Use annotated downbeats, including the final bar up to the end of the file."""
+def bar_clips(source, beats, *, bars=4, offset=0):
+    """Use complete phrases on annotated downbeats. Drop any incomplete final phrase."""
+    if bars not in (4, 8) or not 0 <= offset < bars or offset + bars > 12:
+        raise ValueError("expected a four- or eight-bar phrase and an offset fitting 12 bars")
     if len(beats) not in (48, 64) or any(
         b["value"]["position"] != i % 4 + 1 or b["value"]["num_beats"] != 4
         or b["value"]["beat_units"] != 4 for i, b in enumerate(beats)
@@ -53,20 +55,24 @@ def four_bar_clips(source, beats):
     times = [round(b["time"] * rate) for b in beats] + [source.getnframes()]
     if times[0] != 0 or any(a >= b for a, b in zip(times, times[1:])):
         raise ValueError("unordered beats or invalid clip boundaries")
-    for i in range(0, len(beats), 16):
-        yield clip_bytes(source, times[i], times[i + 16] - times[i])
+    step = 4 * bars
+    for i in range(4 * offset, len(beats) - step + 1, step):
+        yield clip_bytes(source, times[i], times[i + step] - times[i])
 
 
-def bar_inputs(root, divisions):
-    """The recording's global annotation is a proxy for the key of each four-bar phrase."""
+def bar_inputs(root, divisions, *, bars=4, offset=0):
+    """The recording's global annotation is a proxy for the key of each phrase."""
     with guitarset_source(root) as (names, audio, labels):
         for name in names:
             data = json.loads(labels.read(name + ".jams"))["annotations"]
             beats, = [a["data"] for a in data if a["namespace"] == "beat_position"]
             key = annotated_key(labels, name)
             with wave.open(io.BytesIO(audio.read(name + "_mic.wav")), "rb") as source:
-                for i, clip in enumerate(four_bar_clips(source, beats)):
-                    group = "first_eight_bars" if i < 2 else "later_bars"
+                for i, clip in enumerate(bar_clips(source, beats, bars=bars, offset=offset)):
+                    start = offset + i * bars
+                    group = "first_eight_bars" if start + bars <= 8 else "later_bars"
+                    if start < 8 < start + bars:
+                        group = "crossing_bar_eight"
                     with wave.open(io.BytesIO(clip), "rb") as cycle:
                         for cut in rotations(cycle, divisions):
                             yield (group, (name, i), key), cut
@@ -207,6 +213,8 @@ if __name__ == "__main__":
     parser.add_argument("source", type=Path, help="key/wav TSV or GuitarSet directory")
     parser.add_argument("--seconds", type=int, choices=range(2, 7), help="GuitarSet duration (default 6)")
     parser.add_argument("--divisions", type=int, choices=range(2, 9), help="loop starts (default 3)")
+    parser.add_argument("--bars-per-loop", type=int, choices=(4, 8), help="phrase length (default 4)")
+    parser.add_argument("--bar-offset", type=int, help="skip opening bars before grouping phrases")
     parser.add_argument("--loop-cli", type=Path, help="also check invariant --loop-key output with this CLI")
     parser.add_argument("--baseline", type=Path, help="earlier examples/evaluate binary")
     parser.add_argument("--baseline-loop-cli", type=Path, help="compare --loop-cli with this earlier loop CLI")
@@ -218,11 +226,13 @@ if __name__ == "__main__":
         parser.error("--seconds applies only to guitarset")
     if args.include_long and args.corpus != "loops":
         parser.error("--include-long applies only to loops")
+    if (args.bars_per_loop is not None or args.bar_offset is not None) and args.corpus != "bars":
+        parser.error("--bars-per-loop and --bar-offset apply only to bars")
     if args.corpus == "bars":
         if not args.loop_cli:
-            parser.error("provide --loop-cli to evaluate four-bar GuitarSet cycles")
+            parser.error("provide --loop-cli to evaluate GuitarSet cycles")
         size = args.divisions or 3
-        items = bar_inputs(args.source, size)
+        items = bar_inputs(args.source, size, bars=args.bars_per_loop or 4, offset=args.bar_offset or 0)
     elif args.corpus == "loops":
         size = args.divisions or 3
         items = loop_inputs(args.source, size, include_long=args.include_long)
