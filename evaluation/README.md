@@ -2,8 +2,9 @@
 
 [日本語](README.ja.md)
 
-See [loop accuracy and search by excerpt position](loop-accuracy.md) for the latest results.
-The [previous comparison](loop-stability.md) introduced the complete-cycle key estimator.
+See [parallel keys, arrangements and cross-album retrieval](parallel-keys.md) for the latest results.
+Earlier reports measure [loop accuracy and search by excerpt position](loop-accuracy.md).
+The [loop stability comparison](loop-stability.md) introduced the complete-cycle key estimator.
 The [short excerpts and retrieval across works](short-excerpts.md) report includes held-out players and works.
 Earlier reports cover [minor keys and retrieval across different works](relative-keys.md) and
 [key stability and alternate versions](key-stability.md).

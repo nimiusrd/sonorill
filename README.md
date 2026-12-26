@@ -45,6 +45,7 @@ profile for the task or set individual weights with `--weights`.
 
 ```sh
 target/release/sonorill --similar --limit 5 track.wav ./music
+target/release/sonorill --similar --profile arrangement --limit 5 track.wav ./music
 target/release/sonorill --similar --profile sound --limit 5 track.wav ./music
 target/release/sonorill --similar --profile style --limit 5 track.wav ./music
 target/release/sonorill --similar --weights tempo=3,timbre=1 track.wav a.wav b.wav
@@ -53,6 +54,7 @@ target/release/sonorill --similar --weights tempo=3,timbre=1 track.wav a.wav b.w
 | `--profile` | Rust API on `SimilarityWeights` | Use case |
 | --- | --- | --- |
 | `balanced` (default) | `BALANCED` | General music search |
+| `arrangement` | `ARRANGEMENT` | Other arrangements with similar pitch movement and changes in level |
 | `performance` | `PERFORMANCE` | Other performances in a similar key and tempo |
 | `sound` | `SOUND` | Other pieces with similar instrumentation or production |
 | `style` | `STYLE` | Other pieces with similar rhythm and level changes |
@@ -61,21 +63,26 @@ target/release/sonorill --similar --weights tempo=3,timbre=1 track.wav a.wav b.w
 For example, pass `SimilarityWeights::STYLE` as the last argument to
 `find_similar`. Profiles only change the weights. You can reuse the same
 features across profiles. `sound` ignores the BPM comparison. `style` ignores
-absolute chroma and does not classify genres. Performance search can miss
-transposed covers.
+absolute chroma and does not classify genres.
+
+Try `arrangement` for versions that follow a similar sequence of sections.
+For different passages with similar instrumentation and production, try
+`sound`. See the [comparison on recorded versions](evaluation/parallel-keys.md).
+Use `--work-map` to look for other works. It excludes all versions of the
+query work, including arrangements.
 
 The JSON `matches` array contains up to ten results by default, ordered by
 descending `score` and then by absolute `path`. Each result includes the
 individual scores in `components`. A score closer to 1 means a closer match.
 
-| Component | Balanced | Performance | Sound | Style | Segment | Features compared |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `timbre` | 35 | 5 | 75 | 10 | 30 / 20 | Changes in 24 bands, seven-band power overlap, brightness and bass fraction |
-| `harmony` | 15 | 40 | 10 | 0 | 45 / 35 | Chroma overlap, without transposition |
-| `tempo` | 10 | 40 | 0 | 10 | 5 / 30 | Log BPM ratio, scoring 1 at equal speed and 0 at half or double speed and beyond |
-| `rhythm` | 10 | 5 | 5 | 35 | 5 | Repeated attacks, pulse regularity, density and relative beat intervals |
-| `energy` | 10 | 5 | 5 | 5 | 10 | Overall intensity |
-| `structure` | 20 | 5 | 5 | 40 | 5 / 0 | Level contour, dynamics, contrast and complexity |
+| Component | Balanced | Arrangement | Performance | Sound | Style | Segment | Features compared |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `timbre` | 35 | 5 | 5 | 75 | 10 | 30 / 20 | Changes in 24 bands, seven-band power overlap, brightness, bass fraction and MFCCs |
+| `harmony` | 15 | 40 | 40 | 10 | 0 | 45 / 35 | Chroma overlap and ordered changes in pitch-class balance |
+| `tempo` | 10 | 5 | 40 | 0 | 10 | 5 / 30 | Log BPM ratio, scoring 1 at equal speed and 0 at half or double speed and beyond |
+| `rhythm` | 10 | 10 | 5 | 5 | 35 | 5 | Repeated attacks, pulse regularity, density and relative beat intervals |
+| `energy` | 10 | 5 | 5 | 5 | 5 | 10 | Overall intensity |
+| `structure` | 20 | 35 | 5 | 5 | 40 | 5 / 0 | Level contour, dynamics, contrast and complexity |
 
 The two segment weights apply to queries with fewer than 16 detected beats
 and to queries with 16 or more, respectively. Resolve the weights once per
@@ -115,12 +122,33 @@ six-second clip ignores contour order and a 20-second clip uses its full
 weight. To exclude a clip's source recording from the results, give both
 the same work ID.
 
-In Rust, `report.texture` contains three fixed-size measurements,
-`spectral_change`, `spectral_edges` and `onset_correlation`. Each is `None`
-when unavailable. The extra timbre comparison requires both spectral
-measurements on both recordings. When constructing `Texture` with a struct
-literal, add `spectral_edges: None` or use `..Default::default()` to omit
-missing fields. A `Report` can still use `texture: Default::default()`.
+For recordings of comparable length, Sonorill also compares changes in
+pitch and level over 16 sections. These comparisons fade in as the shorter
+recording goes from 32 to 64 seconds. The excerpt limit above also applies.
+
+- `harmony` combines global chroma overlap with changes around the mean
+  of each pitch class. If pitch movement goes beyond changes in level
+  and lines up well under a single transposition, the shifted comparison
+  can close up to half the gap to a direct match. A different song form
+  or a changing transposition can still defeat the comparison.
+- `structure` considers whether the levels rise and fall together. Nearly
+  flat levels have little influence. A large difference in duration can
+  halve the support from aligned level changes.
+- `timbre` also uses mel-frequency cepstral coefficients (MFCCs) when both
+  recordings support them. The factor is `0.875 + 0.125 × MFCC similarity`.
+  This requires at least 22,050 Hz, sufficient FFT resolution and at
+  least two windows with energy in the measured frequency range.
+
+In Rust, `report.texture.mfcc` holds means and standard deviations of 19
+coefficients and `report.texture.pitch_contour` summarizes pitch movement
+in 16 sections. Both have fixed size and are `None` when unavailable.
+`Mfcc::from_stats` accepts external summaries. Compare statistics computed
+with matching filter banks and conventions. Excerpt scoring still needs
+`spectral_change` and `spectral_edges` on both recordings.
+
+**Rust compatibility** matters for existing `Texture` struct literals.
+Add `mfcc: None` and `pitch_contour: None` or use `..Texture::default()`
+to supply missing fields. A `Report` can still use `texture: Default::default()`.
 The CLI JSON fields are unchanged.
 
 Use either `--profile` or `--weights` once. Custom weights take integers
@@ -346,6 +374,14 @@ classes stays nearly constant. This adjustment tapers from six seconds to
 zero at eight seconds. A passage can be in a different key from the whole
 piece. Analyze the full recording when you need its global key.
 
+For **parallel keys** such as C major and C minor, the estimator may
+reconsider the mode once the tonic is established and at least four pitch
+classes stand out. For ordinary recordings it compares the sixths and
+sevenths when the thirds are unclear, a strong bass supports the tonic
+and that tonic grows stronger near the end. The correction fades in from
+six to twelve seconds. It preserves the tonic and abstentions. A change
+of mode cannot increase confidence.
+
 For an existing histogram, `Tonality::from_chroma(bins)` normalizes twelve
 nonnegative finite values in C-to-B order. It returns `None` for invalid
 input. Silence and ambiguous distributions give a valid result with no key.
@@ -374,6 +410,9 @@ keys sharing a scale, such as C major and A minor, it also compares the
 lowest clear pitch across windows. When all seven degrees and several
 simultaneous notes are present, the bass under the supporting chords
 also helps. A flat seventh can favor minor when neither third is clear.
+To distinguish parallel keys it also weighs the thirds in the bass and
+the relative strength of the sixths. Where both thirds occur, a flat
+sixth or seventh can help discount a possible harmonic of the tonic.
 These adjustments leave the reported chroma unchanged.
 
 In Rust, call `Tonality::from_loop(sample_rate, channels, &pcm)?` on interleaved
@@ -413,6 +452,10 @@ cargo tree --frozen -e all
 
 The dependency tree should contain only Sonorill. The test suite generates its
 own signals and WAV fixtures. Cargo forbids unsafe code in all targets.
+
+[Parallel keys, alternate arrangements and cross-album retrieval](evaluation/parallel-keys.md)
+covers major/minor errors, stability across cuts, two-way retrieval of
+arrangements and matches on other albums.
 
 [Loop accuracy and search by excerpt position](evaluation/loop-accuracy.md)
 reports correct keys, abstentions, the weakest query positions and how
