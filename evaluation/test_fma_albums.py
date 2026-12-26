@@ -3,7 +3,10 @@
 import unittest
 from unittest.mock import patch
 
-from fma_albums import Track, changes, compare, features, metadata, pairs, summarize, training_scale, trials
+from fma_albums import (
+    Track, changes, compare, evaluate_split, features, metadata, pairs,
+    summarize, training_scale, trials,
+)
 
 
 def track(n, side):
@@ -84,6 +87,25 @@ class AlbumFeaturesTests(unittest.TestCase):
         for invalid in [[2], [0, 1], [1, 6]]:
             with self.assertRaisesRegex(ValueError, "invalid ranks"):
                 summarize({"sonorill": [1, 5], "euclidean": invalid}, 5)
+
+    @patch("fma_albums.compare")
+    def test_track_draws_keep_the_first_result_and_do_not_multiply_artists(self, compare_mock):
+        tracks = [track(i, side) for i in range(7) for side in (0, 1)]
+        with self.assertRaisesRegex(ValueError, "one draw"):
+            evaluate_split(tracks, {}, "test", 5, (), draws=0)
+        def score(n):
+            return summarize({"sonorill": [1] * n + [3] * (14 - n)}, 5)
+        compare_mock.side_effect = [score(2), score(2), score(6), score(9)]
+        self.assertEqual(evaluate_split(tracks, {}, "test", 5, ()), score(2))
+        result = evaluate_split(tracks, {}, "test", 5, (), draws=3)
+        details = result.pop("sensitivity")
+        self.assertEqual(result, score(2))
+        self.assertEqual(details["draws"], 3)
+        self.assertEqual(details["distinct_pairs"], 7)
+        self.assertEqual(details["scores"]["sonorill"]["top1"], [2, 6, 9])
+        self.assertEqual(details["scores"]["sonorill"]["hit5"], [14] * 3)
+        for call, seed in zip(compare_mock.call_args_list, (42, 42, 43, 44), strict=True):
+            self.assertEqual(call.args[0], pairs(tracks, "test", seed))
 
     @patch("fma_albums.predict")
     def test_reference_distances_use_only_training_scales_and_the_same_test_pairs(self, predict):

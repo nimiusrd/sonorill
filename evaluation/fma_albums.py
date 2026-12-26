@@ -112,13 +112,13 @@ def distinct(a, b):
     return a.album != b.album and a.release != b.release and a.title != b.title
 
 
-def pairs(tracks, split):
+def pairs(tracks, split, seed=42):
     """One pair per artist, independent of acoustic distances."""
     artists = defaultdict(list)
     for item in tracks:
         if item.split == split:
             artists[item.artist].append(item)
-    rng = random.Random(42)
+    rng = random.Random(seed)
     selected = []
     for _, group in sorted(artists.items()):
         if len({t.album for t in group}) < 2:
@@ -232,17 +232,48 @@ def summarize(ranks, size):
             "random_rates": {"top1": 1 / size, "hit5": 5 / size}, "scores": scores}
 
 
+def evaluate_split(tracks, vectors, split, size, scales, executable=None, *, draws=1):
+    """Keep the first draw as the main result. Repeated draws reuse artists."""
+    if draws < 1:
+        raise ValueError("need at least one draw")
+    scores = defaultdict(lambda: defaultdict(list))
+    distinct_pairs = set()
+    artists = None
+    result = None
+    for seed in range(42, 42 + draws):
+        selected = pairs(tracks, split, seed)
+        current = {a.artist for a, _ in selected}
+        if artists is not None and current != artists:
+            raise ValueError("artist set changed between draws")
+        artists = current
+        row = compare(selected, vectors, size, scales, executable)
+        if result is None:
+            result = row
+        if draws == 1:
+            return result
+        distinct_pairs.update(tuple(sorted((a.number, b.number))) for a, b in selected)
+        for name, metrics in row["scores"].items():
+            for metric in ("top1", "hit5", "mrr"):
+                scores[name][metric].append(metrics[metric])
+    result["sensitivity"] = {
+        "draws": draws, "distinct_pairs": len(distinct_pairs), "scores": scores,
+    }
+    return result
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path, help="local fma_metadata.zip")
     parser.add_argument("--split", nargs="+", choices=SPLITS, default=["test"])
     parser.add_argument("--candidates", type=int, default=100)
+    parser.add_argument("--draws", type=int, default=1,
+                        help="repeat the track pairing with seeds starting at 42")
     parser.add_argument("--executable", type=Path, help="examples/compare_mfcc binary")
     args = parser.parse_args()
     records, stats = read_archive(args.archive)
     scales = training_scale(records, stats)
     result = {}
     for group in args.split:
-        matches = pairs(records, group)
-        result[group] = compare(matches, stats, args.candidates, scales, args.executable)
+        result[group] = evaluate_split(records, stats, group, args.candidates, scales,
+                                       args.executable, draws=args.draws)
     print(json.dumps(result, indent=2, allow_nan=False))
