@@ -242,7 +242,11 @@ describe key changes.
 
 The key path favors clear chords over quiet tails. It compresses the
 accumulated root evidence so a persistent bass or lead is less likely to
-dominate. This leaves the reported chroma and search features unchanged.
+dominate. For close relative keys it uses both the whole recording and the
+ending. For example, the tonic triads of C major and A minor share C and E,
+so G versus A helps distinguish them. A short excerpt may end on a different
+chord from the recording. The key adjustment leaves the reported chroma
+and search features unchanged.
 
 For an existing histogram, `Tonality::from_chroma(bins)` normalizes twelve
 nonnegative finite values in C-to-B order. It returns `None` for invalid
@@ -283,6 +287,10 @@ cargo tree --frozen -e all
 
 The dependency tree should contain only Sonorill. The test suite generates its
 own signals and WAV fixtures. Cargo forbids unsafe code in all targets.
+
+[Minor keys, relative keys and retrieval across different works](evaluation/relative-keys.md)
+compares exact keys, relative-key errors and abstentions. The search evaluation
+excludes all versions of the query work and measures matching artists or styles.
 
 See [key stability and alternate versions](evaluation/key-stability.md)
 for vocal and instrumental pairs, arrangements, excerpt consistency, and a

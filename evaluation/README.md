@@ -2,9 +2,9 @@
 
 [日本語](README.ja.md)
 
-For later comparisons of vocal mixes, arrangements and key accuracy, see
-[key stability and alternate versions](key-stability.md). The results below
-describe the analyzer at commit `37513e0`.
+See [minor keys and retrieval across different works](relative-keys.md) and
+[key stability and alternate versions](key-stability.md) for newer results.
+The comparison below describes the analyzer at commit `37513e0`.
 
 We compared `567ef8c` and `37513e0` on the same 360 microphone recordings from
 [GuitarSet 1.1.0](https://zenodo.org/records/3371780). The results describe
