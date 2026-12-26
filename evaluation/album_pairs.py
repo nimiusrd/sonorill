@@ -6,7 +6,8 @@ from functools import cache
 import json
 from math import comb
 from pathlib import Path
-from statistics import mean
+from random import Random
+from statistics import mean, quantiles
 
 from albums import Recording
 from benchmark import analyze
@@ -102,6 +103,32 @@ def changes(plan, previous, current, cutoff):
             "artists_down": sum(n < 0 for n in net.values())}
 
 
+def paired_bootstrap(plan, previous, current, draws):
+    """Resample artists with both directions intact. Keep candidate rankings fixed."""
+    def rates(rank):
+        return rank == 1, rank is not None and rank <= CUTOFF, 1 / rank if rank else 0.0
+
+    groups = defaultdict(list)
+    for t, old, new in zip(plan, previous, current, strict=True):
+        groups[t.artist].append(tuple(b - a for a, b in zip(rates(old), rates(new), strict=True)))
+    if not groups or any(len(pair) != 2 for pair in groups.values()) or draws < 2:
+        raise ValueError("bootstrap needs both queries per artist and at least two draws")
+    pairs = [tuple((a + b) / 2 for a, b in zip(*pair, strict=True)) for pair in groups.values()]
+    n = len(pairs)
+    rng = Random(42)
+    samples = []
+    for _ in range(draws):
+        draw = [pairs[rng.randrange(n)] for _ in range(n)]
+        samples.append(tuple(sum(values) / n for values in zip(*draw, strict=True)))
+
+    result = {"draws": draws}
+    for i, metric in enumerate(("top1_rate", "hit5_rate", "mrr")):
+        cutoffs = quantiles((row[i] for row in samples), n=40, method="inclusive")
+        result[metric] = {"difference": mean(row[i] for row in pairs),
+                          "lower": cutoffs[0], "upper": cutoffs[-1]}
+    return result
+
+
 def query_indices(plan, artists=None):
     """Hold out queries while keeping all other artists in the gallery."""
     if artists is None:
@@ -111,7 +138,7 @@ def query_indices(plan, artists=None):
     return [i for i, t in enumerate(plan) if t.artist in artists]
 
 
-def summarize(plan, current, baseline=None, sizes=(), *, minimum=CUTOFF, artists=None):
+def summarize(plan, current, baseline=None, sizes=(), *, minimum=CUTOFF, artists=None, draws=0):
     # Restrict queries only after ranking. Their indices still refer to
     # the full recording list, even for the target-album control.
     indices = [i for i in query_indices(plan, artists) if len(plan[i].pool) >= minimum]
@@ -151,6 +178,8 @@ def summarize(plan, current, baseline=None, sizes=(), *, minimum=CUTOFF, artists
             report["previous"] = scores(old)
             report["top1"] = changes(selected, old, new, 1)
             report["hit5"] = changes(selected, old, new, CUTOFF)
+            if draws:
+                report["bootstrap"] = paired_bootstrap(selected, old, new, draws)
             if sizes:
                 report["expected_previous"] = {size: sampled(selected, old, size) for size in sizes}
         result["profiles"][profile] = report
@@ -159,7 +188,7 @@ def summarize(plan, current, baseline=None, sizes=(), *, minimum=CUTOFF, artists
     return result
 
 
-def report(entries, opposite, current, earlier=None, sizes=(), *, artists=None):
+def report(entries, opposite, current, earlier=None, sizes=(), *, artists=None, draws=0):
     """Compare both galleries and a control with the destination album known."""
     combined = trials(entries, combined=True)
     # Restrict *all* candidates to the target release. A shared album
@@ -172,13 +201,15 @@ def report(entries, opposite, current, earlier=None, sizes=(), *, artists=None):
     return {
         "artists": len(entries) // 2,
         "albums": len(albums),
-        "opposite": summarize(opposite, current, earlier, sizes, artists=artists),
+        "opposite": summarize(opposite, current, earlier, sizes, artists=artists, draws=draws),
         "combined": summarize(combined, current, earlier, artists=artists),
         "target_album": summarize(control, current, earlier, minimum=CUTOFF + 1, artists=artists),
     }
 
 
-def evaluate(source, executable=None, baseline=None, sizes=(), *, artists=None):
+def evaluate(source, executable=None, baseline=None, sizes=(), *, artists=None, draws=0):
+    if draws and (baseline is None or draws < 2):
+        raise ValueError("bootstrap requires a baseline and at least two draws")
     items = local_entries(source, entry_type=Recording)
     entries = [e for e, _ in items]
     opposite = trials(entries)
@@ -187,7 +218,7 @@ def evaluate(source, executable=None, baseline=None, sizes=(), *, artists=None):
         validate_size(min(len(opposite[i].pool) for i in indices), size)
     _, _, current = analyze(items, executable=executable)
     earlier = analyze(items, executable=baseline)[2] if baseline else None
-    return report(entries, opposite, current, earlier, sizes, artists=artists)
+    return report(entries, opposite, current, earlier, sizes, artists=artists, draws=draws)
 
 
 if __name__ == "__main__":
@@ -199,9 +230,12 @@ if __name__ == "__main__":
                         help="also compute expected rates for smaller opposite-side galleries")
     parser.add_argument("--query-artists", type=Path,
                         help="UTF-8 file with one artist label per line, keeping the full candidate pool")
+    parser.add_argument("--bootstrap", type=int, default=0, metavar="DRAWS",
+                        help="resample paired artists for opposite-side changes against --baseline")
     args = parser.parse_args()
     artists = None
     if args.query_artists:
         artists = {line.strip() for line in args.query_artists.read_text(encoding="utf-8-sig").splitlines()}
-    result = evaluate(args.source, args.executable, args.baseline, args.candidates, artists=artists)
+    result = evaluate(args.source, args.executable, args.baseline, args.candidates,
+                      artists=artists, draws=args.bootstrap)
     print(json.dumps(result, indent=2, allow_nan=False))

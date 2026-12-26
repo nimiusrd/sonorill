@@ -7,7 +7,9 @@ from statistics import mean
 import unittest
 from unittest.mock import patch
 
-from album_pairs import changes, evaluate, expected, ranks, report, scores, summarize, trials
+from album_pairs import (
+    changes, evaluate, expected, paired_bootstrap, ranks, report, scores, summarize, trials,
+)
 from albums import Recording
 
 
@@ -149,6 +151,23 @@ class AlbumPairTests(unittest.TestCase):
         self.assertEqual(report["expected"][5]["mrr"], 1.0)
         self.assertEqual(report["expected_previous"][5]["hit5_rate"], 0.0)
 
+    def test_bootstrap_keeps_sides_together_even_after_shuffling(self):
+        plan = trials(songs())
+        plan = plan[::2] + plan[1::2]
+        old = [1] * 7 + [None] * 7
+        for previous, current, estimates in [
+            (old, old[::-1], (0.0, 0.0, 0.0)),
+            ([None] * 14, [1] * 7 + [2] * 7, (0.5, 1.0, 0.75)),
+        ]:
+            result = paired_bootstrap(plan, previous, current, 100)
+            for metric, value in zip(("top1_rate", "hit5_rate", "mrr"), estimates, strict=True):
+                self.assertEqual(result[metric], dict(difference=value, lower=value, upper=value))
+        with self.assertRaisesRegex(ValueError, "both queries"):
+            paired_bootstrap(plan[:-1], old[:-1], old[:-1], 100)
+        for base, draws in ((None, 50), (Path("old"), 1), (Path("old"), -1)):
+            with self.assertRaisesRegex(ValueError, "baseline"):
+                evaluate(Path("unused"), baseline=base, draws=draws)
+
     @patch("album_pairs.local_entries")
     @patch("album_pairs.analyze")
     def test_identical_inputs_for_both_versions_and_no_labels_in_results(self, analyze, local):
@@ -161,12 +180,14 @@ class AlbumPairTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             evaluate(Path("input"), sizes=[8])
         analyze.assert_not_called()
-        result = evaluate(Path("input"), Path("now"), Path("old"), [5])
+        result = evaluate(Path("input"), Path("now"), Path("old"), [5], draws=100)
         self.assertEqual(analyze.call_count, 2)
         self.assertTrue(all(call.args == (items,) for call in analyze.call_args_list))
         self.assertNotIn("private", str(result))
         self.assertEqual(result["combined"]["candidates"], {"min": 13, "max": 13})
         self.assertIsNone(result["target_album"])
+        self.assertEqual(result["opposite"]["profiles"]["default"]["bootstrap"]["draws"], 100)
+        self.assertNotIn("bootstrap", result["combined"]["profiles"]["default"])
         self.assertNotIn("previous", result["opposite"]["profiles"]["style"])
 
 
