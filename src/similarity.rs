@@ -12,6 +12,10 @@ const INTERVAL_BINS: usize = 4 * STEPS_PER_BEAT;
 pub struct TrackFeatures {
     metrics: Metrics,
     texture: Texture,
+    // Cache the sorted bands and both normalizers once per recording.
+    ranked_change: [f64; crate::texture::BANDS],
+    activity: f64,
+    onset_strength: f64,
     bands: [f64; BAND_EDGES_HZ.len()],
     chroma: Option<[f64; PITCH_CLASSES.len()]>,
     bpm: Option<f64>,
@@ -22,15 +26,28 @@ pub struct TrackFeatures {
 impl Report {
     /// Skip tracks whose peak never exceeds −60 dBFS.
     pub fn features(&self) -> Option<TrackFeatures> {
-        let chroma = self.tonality.chroma;
-        (self.peak > SILENCE_PEAK).then(|| TrackFeatures {
-            metrics: self.metrics,
-            texture: self.texture,
-            bands: self.spectrum.band_power,
-            chroma: chroma.iter().any(|&p| p > 0.0).then_some(chroma),
-            bpm: self.rhythm.bpm,
-            beat_count: self.rhythm.beat_frames.len(),
-            intervals: self.beat_intervals(),
+        (self.peak > SILENCE_PEAK).then(|| {
+            let chroma = self.tonality.chroma;
+            let mut ranked_change = self.texture.spectral_change.unwrap_or_default();
+            let activity = ranked_change.iter().sum();
+            ranked_change.sort_unstable_by(f64::total_cmp);
+            let onset_strength = self
+                .texture
+                .onset_correlation
+                .as_ref()
+                .map_or(0.0, |v| v.iter().map(|x| x.abs()).sum());
+            TrackFeatures {
+                metrics: self.metrics,
+                texture: self.texture,
+                ranked_change,
+                activity,
+                onset_strength,
+                bands: self.spectrum.band_power,
+                chroma: chroma.iter().any(|&p| p > 0.0).then_some(chroma),
+                bpm: self.rhythm.bpm,
+                beat_count: self.rhythm.beat_frames.len(),
+                intervals: self.beat_intervals(),
+            }
         })
     }
 
@@ -61,17 +78,17 @@ impl Report {
 /// Relative importance of each similarity component. Set a weight to zero to omit it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SimilarityWeights {
-    /// Spectral balance and change (default 30).
+    /// Spectral balance and change (default 35).
     pub timbre: u16,
-    /// Pitch-class overlap (default 20).
+    /// Pitch-class overlap (default 15).
     pub harmony: u16,
-    /// BPM proximity (default 15).
+    /// BPM proximity (default 10).
     pub tempo: u16,
     /// Onset timing, pulse, density and relative beat intervals (default 10).
     pub rhythm: u16,
     /// Intensity (default 10).
     pub energy: u16,
-    /// Level evolution and complexity (default 15).
+    /// Level evolution and complexity (default 20).
     pub structure: u16,
 }
 
@@ -88,12 +105,12 @@ impl SimilarityWeights {
 
     /// General-purpose balance used by [Default].
     pub const BALANCED: Self = Self {
-        timbre: 30,
-        harmony: 20,
-        tempo: 15,
+        timbre: 35,
+        harmony: 15,
+        tempo: 10,
         rhythm: 10,
         energy: 10,
-        structure: 15,
+        structure: 20,
     };
 
     /// Find another performance in a similar key and at a similar tempo.
@@ -106,24 +123,24 @@ impl SimilarityWeights {
         structure: 5,
     };
 
-    /// Emphasize spectral changes and balance across different recordings.
+    /// Emphasize spectral changes and balance across pieces, ignoring tempo.
     pub const SOUND: Self = Self {
-        timbre: 65,
-        harmony: 5,
-        tempo: 5,
-        rhythm: 10,
-        energy: 10,
+        timbre: 75,
+        harmony: 10,
+        tempo: 0,
+        rhythm: 5,
+        energy: 5,
         structure: 5,
     };
 
     /// Compare level contours and rhythmic feel across pieces without absolute pitch classes.
     pub const STYLE: Self = Self {
-        timbre: 15,
+        timbre: 10,
         harmony: 0,
         tempo: 10,
-        rhythm: 25,
-        energy: 15,
-        structure: 35,
+        rhythm: 35,
+        energy: 5,
+        structure: 40,
     };
 
     /// Match excerpts of the same recording. Put more weight on tempo when
@@ -194,15 +211,19 @@ impl TrackFeatures {
         let balance = 0.6 * overlap(&self.bands, &other.bands)
             + 0.25 * (1.0 - (a.brightness - b.brightness).abs())
             + 0.15 * (1.0 - (a.bass - b.bass).abs());
-        // Changes are typically smaller than the band levels themselves.
-        // Keep the static balance for sustained notes and very short clips.
         let timbre = match (
             &self.texture.spectral_change,
             &other.texture.spectral_change,
         ) {
             (Some(x), Some(y)) => {
-                let change = (1.0 - 2.0 * distance(x, y)).max(0.0);
-                let activity = x.iter().sum::<f64>() + y.iter().sum::<f64>();
+                // Compare where the spectrum moves and, more weakly, how
+                // concentrated that movement is regardless of register.
+                let motion = 0.75 * distance(x, y)
+                    + 0.25 * distance(&self.ranked_change, &other.ranked_change);
+                let activity = self.activity + other.activity;
+                // Normalize active recordings by their combined motion. Keep
+                // small changes in sustained tones from amplifying noise.
+                let change = (1.0 - motion / activity.max(0.5)).max(0.0);
                 balance + 0.75 * (5.0 * activity).min(1.0) * (change - balance)
             }
             _ => balance,
@@ -225,7 +246,15 @@ impl TrackFeatures {
             &self.texture.onset_correlation,
             &other.texture.onset_correlation,
         ) {
-            (Some(x), Some(y)) => rhythm * (1.0 - 0.5 * distance(x, y)).max(0.0),
+            (Some(x), Some(y)) => {
+                // Use absolute mass because centered correlations can be
+                // negative. Weak periodicity must not magnify a small change.
+                let mass = self.onset_strength + other.onset_strength;
+                let timing = (1.0 - distance(x, y) / mass.max(1.0)).max(0.0);
+                // Let conflicting attacks lower the beat-based score without
+                // counting the same mismatch twice or overriding a missed beat.
+                rhythm - 0.75 * (rhythm - timing).max(0.0)
+            }
             _ => rhythm,
         };
         let energy = 1.0 - (a.energy - b.energy).abs();

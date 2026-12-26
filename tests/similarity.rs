@@ -404,3 +404,87 @@ fn independent_work_ids_preserve_the_plain_ranking_and_tie_breaks() {
         assert!(find_similar_by_work(&catalog, &2, 5, weights, |_| ()).is_empty());
     }
 }
+
+#[test]
+fn concentrated_motion_across_registers_beats_equally_strong_diffuse_motion() {
+    let mut report = analyze(&tone(440.0));
+    let mut at = |first, second, third| {
+        let mut changes = [0.0; 24];
+        changes[..3].copy_from_slice(&[first, second, third]);
+        report.texture.spectral_change = Some(changes);
+        report.features().unwrap()
+    };
+    let seed = at(0.5, 0.0, 0.0);
+    let shifted = at(0.0, 0.5, 0.0);
+    let spread = at(0.0, 0.25, 0.25);
+    let weights = SimilarityWeights::SOUND;
+    // Both candidates have the same total motion and no shared band.
+    let a = seed.similarity(&shifted, weights).unwrap();
+    let b = seed.similarity(&spread, weights).unwrap();
+    assert_eq!(a.timbre, 0.4375);
+    assert_eq!(b.timbre, 0.34375);
+    assert_eq!(a, shifted.similarity(&seed, weights).unwrap());
+    assert!(a.score > b.score);
+    assert!(a.score < seed.similarity(&seed, weights).unwrap().score);
+    let library = BTreeMap::from([(0, seed), (1, spread), (2, shifted)]);
+    assert_eq!(*find_similar(&library, &0, 1, weights)[0].id, 2);
+}
+
+#[test]
+fn small_texture_changes_do_not_masquerade_as_a_different_sound_or_pulse() {
+    let mut report = analyze(&tone(220.0));
+    let mut at = |amount: f64| {
+        let mut motion = [0.0; 24];
+        motion[0] = amount.abs();
+        let mut timing = [0.0; 12];
+        timing[0] = amount;
+        report.texture.spectral_change = Some(motion);
+        report.texture.onset_correlation = Some(timing);
+        report.features().unwrap()
+    };
+    let still = at(0.0);
+    let faint = at(0.001);
+    let positive = at(0.75);
+    let negative = at(-0.75);
+    let subtle = still.similarity(&faint, SimilarityWeights::STYLE).unwrap();
+    assert!(subtle.timbre > 0.999 && subtle.rhythm > 0.999);
+    let conflict = positive
+        .similarity(&negative, SimilarityWeights::STYLE)
+        .unwrap();
+    assert_eq!(conflict.rhythm, 0.25);
+    assert_eq!(conflict.timbre, 1.0);
+    assert_eq!(
+        conflict,
+        negative
+            .similarity(&positive, SimilarityWeights::STYLE)
+            .unwrap()
+    );
+}
+
+#[test]
+fn sound_ignores_bpm_while_retaining_the_tempo_component() {
+    let mut report = analyze(&tone(440.0));
+    report.rhythm.bpm = Some(80.0);
+    let a = report.features().unwrap();
+    report.rhythm.bpm = Some(160.0);
+    let b = report.features().unwrap();
+    let sound = a.similarity(&b, SimilarityWeights::SOUND).unwrap();
+    assert_eq!(sound.tempo, Some(0.0));
+    assert_eq!(sound.score, 1.0);
+    assert!(a.similarity(&b, SimilarityWeights::BALANCED).unwrap().score < 1.0);
+}
+
+#[test]
+fn help_lists_the_actual_balanced_weights() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_sonorill"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    let help = String::from_utf8(output.stdout).unwrap();
+    let w = SimilarityWeights::default();
+    assert!(output.status.success());
+    assert!(help.contains(&format!(
+        "timbre={},harmony={},tempo={},rhythm={},energy={},structure={}",
+        w.timbre, w.harmony, w.tempo, w.rhythm, w.energy, w.structure
+    )));
+}

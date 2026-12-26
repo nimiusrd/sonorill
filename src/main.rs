@@ -22,7 +22,7 @@ Analyze a WAV file or standard input (-) and write JSON to standard output.
   --limit N    Return at most N matches (default 10)
   --profile    Choose balanced (default), performance, sound, style or segment
   --weights    Set relative weights, e.g. tempo=3,timbre=1 (others zero)
-               Defaults: timbre=30,harmony=20,tempo=15,rhythm=10,energy=10,structure=15
+               Defaults: timbre=35,harmony=15,tempo=10,rhythm=10,energy=10,structure=20
   --demo-similar  Compare four synthetic tracks
   --waveform   Include up to 512 min/max pairs
   --demo       Analyze a synthetic 750 Hz tone with leading and trailing silence

@@ -3,7 +3,7 @@
 
 use crate::FFT_SIZE;
 
-const BANDS: usize = 24;
+pub(crate) const BANDS: usize = 24;
 const BINS: usize = 12;
 const STRIDE: usize = 3;
 const LAGS: usize = BINS * STRIDE;
