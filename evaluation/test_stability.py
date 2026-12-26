@@ -1,0 +1,47 @@
+"""Confidence filters and exact offsets for adjacent excerpt comparisons."""
+
+import io
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+import wave
+
+from stability import shifted_clips, summarize
+
+
+class StabilityTest(unittest.TestCase):
+    def test_offsets_are_one_second_apart_and_duplicates_do_not_vote_twice(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "track.wav"
+            with wave.open(str(path), "wb") as out:
+                out.setparams((1, 1, 8000, 0, "NONE", "not compressed"))
+                out.writeframes(b"".join(bytes([i]) * 8000 for i in range(60)))
+            starts = []
+            for (number, part), data in shifted_clips([path, path]):
+                self.assertEqual((number, part), (1, len(starts)))
+                with wave.open(io.BytesIO(data), "rb") as clip:
+                    self.assertEqual(clip.getnframes(), 160000)
+                    starts.append(clip.readframes(1)[0])
+            self.assertEqual(starts, [12, 13, 39, 40])
+
+    def test_same_number_of_predictions_can_cover_different_pairs(self):
+        strong = {"key": "C major", "key_conf": 0.5}
+        low = {"key": "D major", "key_conf": 0.1}
+        unknown = {"key": None, "key_conf": 0.0}
+        current = [strong, low, strong, strong]
+        earlier = [strong, strong, strong, unknown]
+        result = summarize(current, earlier)
+        self.assertEqual(result["pairs"], 2)
+        self.assertEqual(result["thresholds"][0]["baseline"], {"available": 1, "agree": 1})
+        self.assertEqual(result["thresholds"][2], {
+            "minimum": 0.1, "current": {"available": 2, "agree": 1},
+            "baseline": {"available": 1, "agree": 1},
+            "common": {"available": 1, "baseline_agree": 1, "current_agree": 0},
+        })
+        self.assertEqual(result["thresholds"][-1]["common"]["available"], 0)
+        self.assertNotIn("baseline", summarize(current)["thresholds"][0])
+
+    def test_missing_or_incomplete_pairs_fail(self):
+        for data in ([], [{"key": None, "key_conf": 0}] * 2):
+            with self.assertRaises(ValueError):
+                summarize(data)

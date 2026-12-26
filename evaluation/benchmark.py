@@ -81,6 +81,19 @@ def agreement(pairs, field, same):
     return {"available": len(known), "agree": sum(same(a, b) for a, b in known)}
 
 
+def clip_bytes(w, start, frames):
+    """Encode an exact frame range as a self-contained integer PCM WAV."""
+    w.setpos(start)
+    data = w.readframes(frames)
+    if len(data) != frames * w.getnchannels() * w.getsampwidth():
+        raise ValueError("truncated clip")
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as clip:
+        clip.setparams(w.getparams())
+        clip.writeframes(data)
+    return buf.getvalue()
+
+
 def timed_excerpts(w, seconds, starts):
     """Return two (start frame, WAV bytes) pairs using exact integer offsets."""
     if seconds <= 0 or not 0 <= starts[0] < starts[1] < 100:
@@ -89,18 +102,7 @@ def timed_excerpts(w, seconds, starts):
     first, last = (w.getnframes() * p // 100 for p in starts)
     if first + frames > last or last + frames > w.getnframes():
         raise ValueError("recording too short for non-overlapping excerpts")
-    clips = []
-    for start in (first, last):
-        w.setpos(start)
-        data = w.readframes(frames)
-        if len(data) != frames * w.getnchannels() * w.getsampwidth():
-            raise ValueError("truncated clip")
-        buf = io.BytesIO()
-        with wave.open(buf, "wb") as clip:
-            clip.setparams(w.getparams())
-            clip.writeframes(data)
-        clips.append((start, buf.getvalue()))
-    return clips
+    return [(start, clip_bytes(w, start, frames)) for start in (first, last)]
 
 
 def excerpt_pair(w, seconds, starts):
