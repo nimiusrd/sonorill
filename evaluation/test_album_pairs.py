@@ -1,6 +1,6 @@
 """Check strict album and artist boundaries and ranking statistics."""
 
-from itertools import combinations
+from itertools import combinations, product
 import math
 from pathlib import Path
 from statistics import mean
@@ -134,6 +134,33 @@ class AlbumPairTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 expected(9, rank, 5)
 
+    def test_average_sides_matches_every_assignment_with_shared_albums(self):
+        entries = songs(8)
+        entries[3] = entries[3]._replace(album=entries[0].album)
+        entries[9] = entries[9]._replace(album=entries[1].album)
+        orders = [[] for _ in entries]
+        # Exercise pairs with both, one or neither song ahead of the
+        # target, including a higher-ranked song on the query album.
+        orders[0] = [3, 4, 5, 6, 8, 10, 12, 14, 1]
+        orders[1] = [9, 3, 6, 0, 4]
+        previous = [[] for _ in entries]
+        previous[0] = [1]
+        result = report(entries, trials(entries), {"sound": orders},
+                        {"sound": previous}, artists={0})
+        actual = result["opposite"]["profiles"]["sound"]["average_sides"]
+        self.assertEqual(actual["previous"], dict(top1_rate=0.5, hit5_rate=0.5, mrr=0.5))
+        # Fix the query pair. Swapping all sides leaves both searches unchanged.
+        positions = []
+        for assignment in product((0, 1), repeat=7):
+            swapped = [e._replace(gallery="a" if e.gallery == "b" else "b")
+                       if e.label and assignment[e.label - 1] else e for e in entries]
+            positions.extend(ranks(trials(swapped), orders)[:2])
+        expected_scores = scores(positions)
+        for key in ("top1", "hit5"):
+            self.assertAlmostEqual(actual["current"][key + "_rate"],
+                                   expected_scores[key] / len(positions))
+        self.assertAlmostEqual(actual["current"]["mrr"], expected_scores["mrr"])
+
     def test_credit_paired_gains_separately_from_direction_changes(self):
         plan = trials(songs())
         old = [1, 7, None, None, 1, 1] + [None] * 8
@@ -189,6 +216,8 @@ class AlbumPairTests(unittest.TestCase):
         self.assertEqual(result["opposite"]["profiles"]["default"]["bootstrap"]["draws"], 100)
         self.assertNotIn("bootstrap", result["combined"]["profiles"]["default"])
         self.assertNotIn("previous", result["opposite"]["profiles"]["style"])
+        self.assertNotIn("previous", result["opposite"]["profiles"]["style"]["average_sides"])
+        self.assertNotIn("average_sides", result["combined"]["profiles"]["default"])
 
 
 if __name__ == "__main__":

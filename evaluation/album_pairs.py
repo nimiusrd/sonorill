@@ -70,6 +70,13 @@ def validate_size(total, size):
         raise ValueError("sample size must fit every pool and be at least five")
 
 
+def rank_metrics(probabilities, first=1):
+    """Mean top-one, top-five and reciprocal rank for consecutive possible ranks."""
+    return (probabilities[0] if first == 1 else 0.0,
+            sum(probabilities[:max(0, CUTOFF + 1 - first)]),
+            sum(p / i for i, p in enumerate(probabilities, first)))
+
+
 @cache
 def expected(total, rank, size):
     """Keep the target and draw size-1 distractors uniformly, without replacement."""
@@ -82,13 +89,43 @@ def expected(total, rank, size):
     count = comb(total - 1, size - 1)
     probabilities = [comb(rank - 1, j) * comb(total - rank, size - 1 - j) / count
                      for j in range(min(rank, size))]
-    return (probabilities[0], sum(probabilities[:CUTOFF]),
-            sum(p / i for i, p in enumerate(probabilities, 1)))
+    return rank_metrics(probabilities)
+
+
+@cache
+def split_metrics(both, one):
+    """Each competing artist contributes exactly one song before album exclusion."""
+    # Both songs ahead of the target guarantee a competitor. If only
+    # one is ahead and eligible, a fair side assignment includes it half
+    # the time. The target's rank is 1 + both + Binomial(one, 1/2).
+    count = 1 << one
+    return rank_metrics([comb(one, j) / count for j in range(one + 1)], 1 + both)
+
+
+def average_sides(combined, orders, indices):
+    """Average over all opposite-side assignments, preserving each two-song pair."""
+    def metrics(i):
+        trial = combined[i]
+        ahead = Counter()
+        for j in orders[i]:
+            if j == trial.target:
+                counts = Counter(ahead.values())
+                return split_metrics(counts[2], counts[1])
+            if j in trial.pool:
+                ahead[combined[j].artist] += 1
+        return 0.0, 0.0, 0.0
+
+    return mean_metrics(metrics(i) for i in indices)
+
+
+def mean_metrics(values):
+    columns = zip(*values, strict=True)
+    return dict(zip(("top1_rate", "hit5_rate", "mrr"), map(mean, columns), strict=True))
 
 
 def sampled(plan, positions, size):
-    values = [expected(len(t.pool), rank, size) for t, rank in zip(plan, positions, strict=True)]
-    return dict(zip(("top1_rate", "hit5_rate", "mrr"), map(mean, zip(*values)), strict=True))
+    return mean_metrics(expected(len(t.pool), rank, size)
+                        for t, rank in zip(plan, positions, strict=True))
 
 
 def changes(plan, previous, current, cutoff):
@@ -189,7 +226,7 @@ def summarize(plan, current, baseline=None, sizes=(), *, minimum=CUTOFF, artists
 
 
 def report(entries, opposite, current, earlier=None, sizes=(), *, artists=None, draws=0):
-    """Compare both galleries and a control with the destination album known."""
+    """Score fixed and re-assigned sides, both galleries and the known-album control."""
     combined = trials(entries, combined=True)
     # Restrict *all* candidates to the target release. A shared album
     # sound alone cannot identify which of its artists we want. Require
@@ -198,10 +235,16 @@ def report(entries, opposite, current, earlier=None, sizes=(), *, artists=None, 
     for i, entry in enumerate(entries):
         albums[entry.album].add(i)
     control = [t._replace(pool=albums[entries[t.target].album]) for t in combined]
+    fixed = summarize(opposite, current, earlier, sizes, artists=artists, draws=draws)
+    indices = query_indices(combined, artists)
+    for name, profile in fixed["profiles"].items():
+        profile["average_sides"] = {"current": average_sides(combined, current[name], indices)}
+        if "previous" in profile:
+            profile["average_sides"]["previous"] = average_sides(combined, earlier[name], indices)
     return {
         "artists": len(entries) // 2,
         "albums": len(albums),
-        "opposite": summarize(opposite, current, earlier, sizes, artists=artists, draws=draws),
+        "opposite": fixed,
         "combined": summarize(combined, current, earlier, artists=artists),
         "target_album": summarize(control, current, earlier, minimum=CUTOFF + 1, artists=artists),
     }
