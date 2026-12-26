@@ -60,8 +60,9 @@ target/release/sonorill --similar --weights tempo=3,timbre=1 track.wav a.wav b.w
 
 For example, pass `SimilarityWeights::STYLE` as the last argument to
 `find_similar`. Profiles only change the weights. You can reuse the same
-features across profiles. The style profile ignores absolute chroma. It
-does not classify genres. Performance search can miss transposed covers.
+features across profiles. `sound` ignores the BPM comparison. `style` ignores
+absolute chroma and does not classify genres. Performance search can miss
+transposed covers.
 
 The JSON `matches` array contains up to ten results by default, ordered by
 descending `score` and then by absolute `path`. Each result includes the
@@ -69,28 +70,41 @@ individual scores in `components`. A score closer to 1 means a closer match.
 
 | Component | Balanced | Performance | Sound | Style | Segment | Features compared |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `timbre` | 30 | 5 | 65 | 15 | 30 / 20 | Changes in 24 bands, seven-band power overlap, brightness and bass fraction |
-| `harmony` | 20 | 40 | 5 | 0 | 45 / 35 | Chroma overlap, without transposition |
-| `tempo` | 15 | 40 | 5 | 10 | 5 / 30 | Log BPM ratio, scoring 1 at equal speed and 0 at half or double speed and beyond |
-| `rhythm` | 10 | 5 | 10 | 25 | 5 | Repeated attacks, pulse regularity, density and relative beat intervals |
-| `energy` | 10 | 5 | 10 | 15 | 10 | Overall intensity |
-| `structure` | 15 | 5 | 5 | 35 | 5 / 0 | Level contour, dynamics, contrast and complexity |
+| `timbre` | 35 | 5 | 75 | 10 | 30 / 20 | Changes in 24 bands, seven-band power overlap, brightness and bass fraction |
+| `harmony` | 15 | 40 | 10 | 0 | 45 / 35 | Chroma overlap, without transposition |
+| `tempo` | 10 | 40 | 0 | 10 | 5 / 30 | Log BPM ratio, scoring 1 at equal speed and 0 at half or double speed and beyond |
+| `rhythm` | 10 | 5 | 5 | 35 | 5 | Repeated attacks, pulse regularity, density and relative beat intervals |
+| `energy` | 10 | 5 | 5 | 5 | 10 | Overall intensity |
+| `structure` | 20 | 5 | 5 | 40 | 5 / 0 | Level contour, dynamics, contrast and complexity |
 
 The two segment weights apply to queries with fewer than 16 detected beats
 and to queries with 16 or more, respectively. Resolve the weights once per
 query with `SimilarityWeights::for_segment(&query)`. All candidates then
 use those weights.
 
-For `timbre`, compare how much the relative amplitudes of 24 bands change
-between FFT windows. This contributes up to 75% of the score. When both
+For `timbre`, changes in the relative amplitudes of 24 bands contribute
+up to 75% of the component score. Three quarters of the change distance
+compares bands at the same frequencies. The rest compares the sorted
+amounts of change. For example, movement concentrated in one band still
+looks similar when the instrument plays in another register. When both
 signals change very little, spectral balance carries more weight. The hop
-is 2,048 frames, so differences in sample rate can affect this comparison.
+is 2,048 frames, so sample rate differences can affect this comparison.
 
 For `rhythm`, start with 60% beat interval overlap and 40% pulse regularity
 and density. Measure intervals in sixths of each track's beat. If beats
-are missing, use regularity and density for the base score. When onset
-correlations are available for both tracks, differences at lags of about
-10–360 ms reduce the score. This comparison works even without a BPM.
+are missing, use regularity and density for the base score. When both tracks
+have onset correlations at lags of about 10–360 ms, compare them relative to
+their combined strength, with a floor for weak patterns. If this timing score
+is lower than the base score, subtract 75% of the gap. This works even
+without a BPM.
+
+For `structure`, compare levels across 16 equal sections. When the shorter
+recording fits within one section of the longer one, split the contour weight
+equally between contrast and complexity. Fade the positional comparison back
+in over the next section. For example, against a 160-second recording, a
+six-second clip ignores contour order and a 20-second clip uses its full
+weight. To exclude a clip's source recording from the results, give both
+the same work ID.
 
 In Rust, `report.texture` contains two fixed-size measurements, `spectral_change`
 and `onset_correlation`. Each is `None` when unavailable and is then skipped
@@ -107,6 +121,23 @@ and skipping symlinks within directories. Search uses UTF-8 paths, excludes
 the query and analyzes each distinct path once per invocation. Silent and
 unreadable candidate files produce warnings on stderr. A failed query or
 missing input path stops the search.
+
+### Reduce repetition in a shortlist
+
+```sh
+target/release/sonorill --similar --diverse --profile sound --limit 5 clip.wav ./music
+```
+
+`--diverse` keeps the usual first result. For each later pick it maximizes
+the query score minus one quarter of the highest similarity to any previous
+pick. Every comparison uses the same weights. Unavailable comparisons add no
+penalty. JSON `score` still measures similarity to the query, so the values
+can increase between picks. Omit `--diverse` for descending score order.
+
+In Rust, use `find_diverse` or `find_diverse_by_work`. With `--work-map`,
+selection follows grouping by work. It uses linear memory and compares
+each pick with the remaining candidates, so keep limits small for large
+collections.
 
 ### Exclude other recordings of the same piece
 
@@ -288,6 +319,14 @@ so G versus A helps distinguish them. A short excerpt may end on a different
 chord from the recording. The key adjustment leaves the reported chroma
 and search features unchanged.
 
+For short excerpts the key estimator samples the pitch signal every 512 frames
+instead of every 2,048, admits weaker peaks gradually and gives the ending
+less influence. This reduces sensitivity to the alignment of a cut with an FFT
+window. The extra evidence fades out from six to eight seconds. It leaves
+the reported chroma, spectrum and other features unchanged. For streams
+of unknown length, the extra pass keeps 1,536 samples per channel and
+runs only near the start. WAVs of eight seconds or more skip it entirely.
+
 For excerpts under eight seconds with at least four prominent pitch classes,
 the estimator also looks for simultaneous minor thirds and perfect fifths.
 It favors the original profile and cadence when the number of active pitch
@@ -301,6 +340,26 @@ input. Silence and ambiguous distributions give a valid result with no key.
 Without the simultaneous notes in each window, the matcher gives more
 weight to the tonic as pitch classes become more evenly represented.
 Reanalyzing `report.tonality.chroma` can give a different key from PCM.
+
+### Analyze one complete loop
+
+```sh
+target/release/sonorill --loop-key loop.wav
+target/release/sonorill --loop-key - < loop.wav
+```
+
+Use this when you have one complete cycle and its starting point is arbitrary.
+The [loop analyzer](src/loops.rs) aligns the cycle to a high-power frame and
+breaks ties by comparing complete frames and their successors. A rotation by
+any whole number of frames gives identical `key`, `key_confidence`, `chroma`
+and `chroma_labels`. A key can still be wrong or `null`. Trimming, crossfading
+or adding samples changes the cycle. Use ordinary analysis for a song excerpt
+with a meaningful ending.
+
+In Rust, call `Tonality::from_loop(sample_rate, channels, &pcm)?` on interleaved
+`f32` samples. The input stays in place. `sonorill::loop_wav_key(reader)?` and
+the CLI buffer up to 8,388,608 decoded samples in total (32 MiB of PCM).
+The normal WAV reader continues to stream.
 
 ### Check a key across sections
 
@@ -334,6 +393,10 @@ cargo tree --frozen -e all
 
 The dependency tree should contain only Sonorill. The test suite generates its
 own signals and WAV fixtures. Cargo forbids unsafe code in all targets.
+
+[Loops, shifted excerpts and similar tracks](evaluation/loop-stability.md)
+compares key agreement with correctness, and reports both gains and losses
+in the top five for different works.
 
 [Short excerpts and retrieval across works](evaluation/short-excerpts.md)
 covers relative-key errors on 3–10 second excerpts and the `sound` and

@@ -2,7 +2,8 @@
 
 [日本語](README.ja.md)
 
-See [short excerpts and retrieval across works](short-excerpts.md) for the latest results, including held-out players and works.
+See [loops, shifted excerpts and similar tracks](loop-stability.md) for the latest results.
+The [short excerpts and retrieval across works](short-excerpts.md) report includes held-out players and works.
 Earlier reports cover [minor keys and retrieval across different works](relative-keys.md) and
 [key stability and alternate versions](key-stability.md).
 The comparison below describes the analyzer at commit `37513e0`.
