@@ -280,3 +280,25 @@ fn rotating_dense_chroma_transposes_the_key_without_changing_confidence() {
         }
     }
 }
+
+#[test]
+fn key_check_partitions_budget_without_overlap_or_rounding_loss() {
+    use sonorill::KeyCheck;
+    for (length, budget) in [(0, 0), (100, 3), (11, 6), (u64::MAX, u64::MAX)] {
+        assert!(KeyCheck::ranges(length, budget).is_none());
+    }
+    for budget in (4..32).chain([u64::MAX / 2, u64::MAX / 2 - 63]) {
+        for extra in [0, 1, 2, 15, 100, u64::MAX] {
+            let frames = (2 * budget).saturating_add(extra);
+            let ranges = KeyCheck::ranges(frames, budget).unwrap();
+            for set in &ranges {
+                assert!(set.iter().all(|s| !s.is_empty() && s.end <= frames));
+                assert!(set.windows(2).all(|s| s[0].end <= s[1].start));
+                assert_eq!(set.iter().map(|s| s.end - s.start).sum::<u64>(), budget);
+            }
+            let mut spans: Vec<_> = ranges.iter().flatten().collect();
+            spans.sort_by_key(|r| r.start);
+            assert!(spans.windows(2).all(|s| s[0].end <= s[1].start));
+        }
+    }
+}

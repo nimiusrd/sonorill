@@ -325,3 +325,124 @@ fn cli_rejects_conflicting_or_repeated_search_profiles() {
         assert!(String::from_utf8(out.stderr).unwrap().contains("only once"));
     }
 }
+
+#[test]
+fn sampled_key_seeks_past_metadata_and_checks_both_modes() {
+    use sonorill::{KeyCheck, check_wav_key};
+    use std::io::Cursor;
+
+    let frames = 132_413;
+    let mut samples = vec![0_u8; frames * 4];
+    let mut expected = Vec::new();
+    for (regions, third) in KeyCheck::ranges(frames as u64, 44_100)
+        .unwrap()
+        .into_iter()
+        .zip([261.6256, 277.1826])
+    {
+        let mut joined = Vec::new();
+        for region in regions {
+            for i in region {
+                let phase = std::f64::consts::TAU * joined.len() as f64 / (4.0 * 44_100.0);
+                let sum = [220.0, third, 329.6276]
+                    .iter()
+                    .map(|hz| (phase * hz).sin())
+                    .sum::<f64>();
+                let sample = (sum * 8000.0) as i16;
+                let frame = [sample.to_le_bytes(), (-sample).to_le_bytes()].concat();
+                samples[i as usize * 4..i as usize * 4 + 4].copy_from_slice(&frame);
+                joined.extend(frame);
+            }
+        }
+        expected.push(
+            analyze_wav(&wav(&format(1, 2, 16), &joined)[..])
+                .unwrap()
+                .tonality,
+        );
+    }
+    let bytes = wave(&[
+        chunk(b"JUNK", b"odd"),
+        chunk(b"fmt ", &format(1, 2, 16)),
+        chunk(b"data", &samples),
+    ]);
+    let mut cursor = Cursor::new([b"prefix".as_slice(), &bytes].concat());
+    cursor.set_position(6);
+    let check = check_wav_key(BufReader::with_capacity(16384, cursor), 1).unwrap();
+    assert_eq!(check.estimates.as_slice(), expected);
+    assert_eq!(check.estimates[0].key.unwrap().to_string(), "A minor");
+    assert_eq!(check.estimates[1].key.unwrap().to_string(), "A major");
+    assert_eq!(check.key(), None);
+}
+
+#[test]
+fn sampled_key_requires_nonempty_disjoint_excerpts_and_complete_data() {
+    use sonorill::check_wav_key;
+    use std::io::Cursor;
+    let samples = vec![128; 44_100 * 3];
+    let bytes = wav(&format(1, 1, 8), &samples);
+    let silent = check_wav_key(Cursor::new(&bytes), 1).unwrap();
+    assert!(silent.estimates.iter().all(|t| t.key.is_none()));
+    assert_eq!(silent.key(), None);
+    for seconds in [0, 2, u32::MAX] {
+        assert!(matches!(
+            check_wav_key(Cursor::new(&bytes), seconds),
+            Err(Error::InvalidKeyBudget)
+        ));
+    }
+    assert!(
+        matches!(check_wav_key(Cursor::new(&bytes[..bytes.len()-1]), 1),
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof)
+    );
+    let partial = wav(&format(1, 2, 16), &[0; 5]);
+    assert!(matches!(
+        check_wav_key(Cursor::new(partial), 1),
+        Err(Error::PartialFrame)
+    ));
+    let bad = wav(&format(1, 0, 16), &[]);
+    assert!(matches!(
+        check_wav_key(Cursor::new(bad), 1),
+        Err(Error::InvalidFormat)
+    ));
+}
+
+#[test]
+fn cli_key_check_reports_only_the_shared_key_and_the_two_estimates() {
+    let data: Vec<u8> = (0..88_200)
+        .flat_map(|i| {
+            let phase = std::f64::consts::TAU * f64::from(i) / 44_100.0;
+            let sum = [220.0, 261.6256, 329.6276]
+                .iter()
+                .map(|hz| (phase * hz).sin())
+                .sum::<f64>();
+            ((sum * 8000.0) as i16).to_le_bytes()
+        })
+        .collect();
+    let file = std::env::temp_dir().join(format!("sonorill-key-test-{}.wav", std::process::id()));
+    let mut writer = fs::File::create_new(&file).unwrap();
+    writer.write_all(&wav(&format(1, 1, 16), &data)).unwrap();
+    drop(writer);
+    let result = Command::new(env!("CARGO_BIN_EXE_sonorill"))
+        .args(["--check-key", "1"])
+        .arg(&file)
+        .output();
+    fs::remove_file(file).unwrap();
+    let output = result.unwrap();
+    assert!(output.status.success());
+    let json = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(json.matches(r#""key": "A minor""#).count(), 3);
+    assert_eq!(json.matches(r#""key_confidence":"#).count(), 2);
+    assert!(json.contains(r#""seconds_per_estimate": 1"#));
+    assert!(!json.contains("bpm"));
+    for args in ["", "1", "0 file", "1.5 file", "1 -", "2 a b"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_sonorill"))
+            .arg("--check-key")
+            .args(args.split_whitespace())
+            .output()
+            .unwrap();
+        assert!(!output.status.success() && output.stdout.is_empty());
+        assert!(
+            String::from_utf8(output.stderr)
+                .unwrap()
+                .contains("expected --check-key")
+        );
+    }
+}

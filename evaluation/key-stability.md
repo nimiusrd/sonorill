@@ -177,6 +177,64 @@ from 3,342 to 3,928. Among 3,179 common predictions, exact matches rose
 from 1,639 to 1,769. Across all 5,489 tracks the count rose from 2,165
 to 2,788.
 
+## Checking keys across slices
+
+`--check-key` splits the frame budget for each estimate into four parts.
+It groups eight disjoint slices as 1, 4, 6, 7 and 2, 3, 5, 8, matching the
+mean and variance of the two sets of time positions. Centers
+fall near 1/16, 3/16, …, 15/16 of the duration. Rounding cumulative frame
+counts preserves the exact budget. Each set passes through the analyzer in
+time order, retaining the window-level evidence lost when averaging four
+normalized chroma vectors. The command returns a key only on agreement.
+
+Both methods use the new estimator twice. We allocate 20 seconds to each
+estimate on local tracks and six seconds on GuitarSet. Continuous inputs
+start at 20% and 65% for local recordings, 10% and 55% for GuitarSet.
+Each cell gives the continuous result followed by the four-slice result.
+
+| Recordings | Matching keys / two estimates | Matches on common pairs | Same recording in top five |
+| --- | --- | --- | --- |
+| 235 local | 115/180 → 88/176 | 93 → 76 of 140 | 187 → 201 |
+| 68 additional | 19/52 → 31/57 | 17 → 26 of 47 | 49 → 59 |
+| 360 GuitarSet | 128/265 → 148/252 | 94 → 116 of 195 | 212 → 202 |
+
+The four-slice check returned 88 keys on the 235 tracks. Another 88 pairs
+disagreed and 59 lacked one or both estimates. Both the number and position
+of slices changed in this comparison. We tried four and eight slices per
+estimate on the 68 recordings, then compared two assignments with four
+slices on the 235 tracks and the other sets. Grouping odd and even slices
+separately gave matching keys on 88 of 235, 29 of 68 and 113 of 360
+GuitarSet recordings (91 correct). We chose the final grouping after
+seeing these results.
+
+On GuitarSet, exact matches against the global key rose from 239/720 to
+363/720 per input. Outside the 160 development recordings, the change was
+123/400 to 201/400. Among pairs giving the same key, 70/128 continuous and
+126/148 distributed estimates were correct. The latter means 126 correct
+keys, 22 errors and 212 abstentions over 360 recordings. Accuracy conditional
+on agreement has a different denominator from full-track accuracy.
+
+Full-track estimates were available on 205 of 235 and 61 of 68 recordings.
+For the two inputs per recording, we compared the same positions with
+available estimates under both methods and on the full track.
+
+| Recordings | Common inputs | Continuous matches full | Four slices match full | Consensus matches full |
+| --- | ---: | ---: | ---: | ---: |
+| 235 local | 322 | 181 (56.2%) | 213 (66.1%) | 79/84 |
+| Vocal and backing subset (12) | 19 | 8 | 13 | 6/6 |
+| 68 additional | 106 | 57 | 80 | 30/31 |
+
+The last column counts recordings. Of 88 matching four-slice pairs on the
+235 tracks, 84 also had a full-track key. The excerpts are part of the
+full track, so agreement measures self-consistency. It does not establish
+accuracy. Direct WAV seeks produced the same two keys and confidence scores
+as separately extracted PCM on all 303 recordings.
+
+Retrieval used `segment` to find one set from the other. First-place hits
+on the 235 tracks fell from 164 to 159. We excluded BPM and beat timing
+because the clips contain artificial joins. Checking across slices is
+opt-in and leaves ordinary full-track analysis and retrieval unchanged.
+
 ## Reproduction
 
 Use Rust and Python 3.12 or newer. All evaluation runs offline, using
@@ -220,6 +278,9 @@ arrangement	day-b.wav	night-b.wav
 python3 -B evaluation/versions.py /path/to/pairs.tsv --baseline "$old"
 python3 -B evaluation/versions.py /path/to/pairs.tsv --baseline "$old" --sections
 python3 -B evaluation/stability.py /path/to/pairs.tsv --baseline "$old"
+cargo build --release --frozen
+python3 -B evaluation/sampling.py local /path/to/pairs.tsv --cli target/release/sonorill
+python3 -B evaluation/sampling.py guitarset /path/to/GuitarSet
 ```
 
 - Each row supplies one candidate. Give the group and query for each
@@ -237,6 +298,11 @@ python3 -B evaluation/stability.py /path/to/pairs.tsv --baseline "$old"
 - Results from `versions.py` include group labels. Choose nonidentifying labels. Ranking every
   candidate takes quadratic time and space. Private recordings, manifests
   and per-track output are excluded from this repository.
+
+`sampling.py local` accepts the same TSV or a WAV folder, using recordings
+of at least 60 seconds. The optional `--cli` compares keys and confidence
+from direct seeks to the supplied PCM excerpts and also compares the two
+methods against full-track estimates.
 
 ### Credits
 

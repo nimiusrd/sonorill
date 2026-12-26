@@ -251,6 +251,27 @@ Without the simultaneous notes in each window, the matcher gives more
 weight to the tonic as pitch classes become more evenly represented.
 Reanalyzing `report.tonality.chroma` can give a different key from PCM.
 
+### Check a key across sections
+
+Analyze the full track by default. To accept a key only when two excerpts
+agree on both tonic and mode, run the following command.
+
+```sh
+target/release/sonorill --check-key 20 track.wav
+```
+
+The number is the total length in seconds **per estimate**. This example
+requires at least 40 seconds in a seekable WAV. It reads eight disjoint
+five-second slices, grouping slices 1, 4, 6, 7 and slices 2, 3, 5, 8. The JSON
+includes both keys and confidence scores in `estimates`. The top-level
+`key` is null on disagreement or a missing estimate. Both estimates can
+make the same mistake. See [results on recordings](evaluation/key-stability.md#checking-keys-across-slices).
+
+In Rust, use `sonorill::check_wav_key(reader, 20)?.key()`. For decoded PCM,
+`KeyCheck::ranges(total_frames, frames_per_estimate)` gives the two sets of
+ranges. Feed each set to a separate `Analyzer` in time order. Joins disrupt
+beat timing and break the correspondence with original timestamps.
+
 ## Development
 
 ```sh

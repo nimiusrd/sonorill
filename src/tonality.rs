@@ -1,6 +1,7 @@
 //! Fold spectral peaks into a track-level pitch-class distribution.
 
 use std::fmt;
+use std::ops::Range;
 
 /// Chroma bin names, in ascending semitones from C. Accidentals use sharps.
 pub const PITCH_CLASSES: [&str; 12] = [
@@ -91,6 +92,57 @@ impl Tonality {
             key: estimate.map(|(key, _)| key),
             confidence: estimate.map_or(0.0, |(_, confidence)| confidence),
         }
+    }
+}
+
+/// Two disjoint excerpts of one recording, sampled by [crate::check_wav_key].
+/// Agreement alone cannot establish that a key is correct.
+#[derive(Debug, PartialEq)]
+pub struct KeyCheck {
+    /// Each estimate uses four time-ordered slices, one in each quarter of the track.
+    pub estimates: [Tonality; 2],
+}
+
+impl KeyCheck {
+    /// Return a key only when both estimates give the same tonic and mode.
+    pub fn key(&self) -> Option<Key> {
+        let [a, b] = &self.estimates;
+        a.key.filter(|&key| b.key == Some(key))
+    }
+
+    /// Plan two disjoint excerpts for a seekable PCM source. Indices are in
+    /// frames, before multiplying by the channel count. Each set contains
+    /// exactly `budget` frames. Returns `None` if either set would need an
+    /// empty slice or if the two sets would overlap.
+    ///
+    /// Feed each set to its own [crate::Analyzer] in order. Keep its tonality
+    /// only, since joins disrupt timing and the concatenated time axis.
+    ///
+    /// ```
+    /// let [a, b] = sonorill::KeyCheck::ranges(48, 8).unwrap();
+    /// assert_eq!(a, [2..4, 20..22, 32..34, 38..40]);
+    /// assert_eq!(b, [8..10, 14..16, 26..28, 44..46]);
+    /// ```
+    pub fn ranges(frames: u64, budget: u64) -> Option<[[Range<u64>; 4]; 2]> {
+        if budget < 4 || budget > frames / 2 {
+            return None;
+        }
+        let spare = frames - 2 * budget;
+        // Divide the unused time into eight gaps, with half a gap at each end.
+        // Round cumulative boundaries so fractional frames never accumulate.
+        let portion = |total: u64, n: usize, d: u128| (u128::from(total) * n as u128 / d) as u64;
+        Some(std::array::from_fn(|side| {
+            std::array::from_fn(|i| {
+                let before = portion(budget, i, 4);
+                let size = portion(budget, i + 1, 4) - before;
+                // A B B A B A A B gives both sets the same mean time and
+                // spread on an evenly spaced grid, up to frame rounding.
+                let order = if matches!(i, 1 | 2) { 1 - side } else { side };
+                let gap = portion(spare, 4 * i + 1 + 2 * order, 16);
+                let start = 2 * before + order as u64 * size + gap;
+                start..start + size
+            })
+        }))
     }
 }
 

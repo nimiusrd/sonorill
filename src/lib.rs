@@ -28,8 +28,8 @@ pub use metrics::{Metrics, SECTIONS};
 pub use rhythm::Rhythm;
 pub use similarity::{Match, Similarity, SimilarityWeights, TrackFeatures, find_similar};
 pub use spectrum::{BAND_EDGES_HZ, FFT_SIZE, Spectrum};
-pub use tonality::{Key, Mode, PITCH_CLASSES, Tonality};
-pub use wav::analyze_wav;
+pub use tonality::{Key, KeyCheck, Mode, PITCH_CLASSES, Tonality};
+pub use wav::{analyze_wav, check_wav_key};
 pub use waveform::{Envelope, Waveform};
 
 use metrics::Levels;

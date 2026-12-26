@@ -1,12 +1,72 @@
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 
-use crate::{Analyzer, Error, Report};
+use crate::{Analyzer, Error, KeyCheck, Report};
 
 /// Analyze the first data chunk of a little-endian RIFF/WAVE stream.
 /// The format chunk must precede the data. Supports 8/16/24/32-bit PCM
 /// and 32-bit IEEE float, including their WAVE_FORMAT_EXTENSIBLE variants.
 /// Reads sequentially, including from pipes. No seek or file-sized allocation.
 pub fn analyze_wav(mut reader: impl Read) -> Result<Report, Error> {
+    let (fmt, size) = read_header(&mut reader)?;
+    let mut analyzer = Analyzer::new(fmt.rate, fmt.channels)?;
+    fmt.feed(reader, size, &mut analyzer)?;
+    analyzer.finish()
+}
+
+/// Cross-check the key using two disjoint excerpts from a seekable WAV.
+/// Each uses `seconds` seconds in total, spread over four slices. A 20-second
+/// setting reads 40 seconds of audio and requires at least that much input.
+/// Use [analyze_wav] for a full analysis or a non-seekable stream.
+///
+/// This checks the declared data extent but only decodes the selected frames.
+/// An ambiguous or changing key can leave [KeyCheck::key] unset.
+///
+/// ```no_run
+/// # fn main() -> Result<(), sonorill::Error> {
+/// let wav = std::fs::File::open("track.wav")?;
+/// let check = sonorill::check_wav_key(wav, 20)?;
+/// if let Some(key) = check.key() {
+///     println!("{key}");
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub fn check_wav_key(mut reader: impl Read + Seek, seconds: u32) -> Result<KeyCheck, Error> {
+    let (fmt, size) = read_header(&mut reader)?;
+    let mut analyzers = [
+        Analyzer::new(fmt.rate, fmt.channels)?,
+        Analyzer::new(fmt.rate, fmt.channels)?,
+    ];
+    let width = u64::from(fmt.channels) * fmt.width as u64;
+    if !u64::from(size).is_multiple_of(width) {
+        return Err(Error::PartialFrame);
+    }
+    let budget = u64::from(fmt.rate) * u64::from(seconds);
+    let ranges =
+        KeyCheck::ranges(u64::from(size) / width, budget).ok_or(Error::InvalidKeyBudget)?;
+    let origin = reader.stream_position()?;
+    let end = reader.seek(SeekFrom::End(0))?;
+    if end.saturating_sub(origin) < u64::from(size) {
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+    }
+    // Read in file order even when the second estimate leads a quarter.
+    for (a, b) in ranges[0].iter().zip(&ranges[1]) {
+        let mut slices = [(0, a), (1, b)];
+        slices.sort_unstable_by_key(|(_, block)| block.start);
+        for (side, block) in slices {
+            reader.seek(SeekFrom::Start(origin + block.start * width))?;
+            // Each slice is bounded by the 32-bit RIFF data size.
+            let bytes = ((block.end - block.start) * width) as u32;
+            fmt.feed(&mut reader, bytes, &mut analyzers[side])?;
+        }
+    }
+    let [a, b] = analyzers;
+    Ok(KeyCheck {
+        estimates: [a.finish()?.tonality, b.finish()?.tonality],
+    })
+}
+
+fn read_header(mut reader: impl Read) -> Result<(Format, u32), Error> {
     let mut header = [0; 12];
     reader.read_exact(&mut header)?;
     if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" {
@@ -26,7 +86,7 @@ pub fn analyze_wav(mut reader: impl Read) -> Result<Report, Error> {
         }
         if &chunk[..4] == b"data" {
             let fmt: Format = format.ok_or(Error::Wav("missing format before data"))?;
-            return fmt.decode(reader, size);
+            return Ok((fmt, size));
         }
         let mut unread = size;
         if &chunk[..4] == b"fmt " {
@@ -112,8 +172,7 @@ impl Format {
         })
     }
 
-    fn decode(&self, mut reader: impl Read, size: u32) -> Result<Report, Error> {
-        let mut analyzer = Analyzer::new(self.rate, self.channels)?;
+    fn feed(&self, mut reader: impl Read, size: u32, analyzer: &mut Analyzer) -> Result<(), Error> {
         let frame_bytes = self.width * usize::from(self.channels);
         let mut remaining = size as usize;
         if !remaining.is_multiple_of(frame_bytes) {
@@ -134,7 +193,7 @@ impl Format {
             analyzer.process(&pcm)?;
             remaining -= count;
         }
-        analyzer.finish()
+        Ok(())
     }
 
     fn sample(&self, bytes: &[u8]) -> f32 {

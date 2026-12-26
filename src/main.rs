@@ -1,6 +1,8 @@
 mod search;
 
-use sonorill::{Analyzer, BAND_EDGES_HZ, Error, PITCH_CLASSES, Report, analyze_wav};
+use sonorill::{
+    Analyzer, BAND_EDGES_HZ, Error, Key, PITCH_CLASSES, Report, analyze_wav, check_wav_key,
+};
 use std::env;
 use std::f64::consts::TAU;
 use std::fs::File;
@@ -9,10 +11,12 @@ use std::process::ExitCode;
 
 const USAGE: &str =
     "Usage: sonorill [--waveform] <FILE.wav | - | --demo | --demo-beats | --demo-key>
+       sonorill --check-key SECONDS FILE.wav
        sonorill --similar [--limit N] [--profile NAME | --weights LIST] QUERY.wav FILE_OR_DIR...
        sonorill --demo-similar
 Analyze a WAV file or standard input (-) and write JSON to standard output.
 
+  --check-key  Compare two disjoint estimates, each using SECONDS across four slices
   --similar    Rank WAV files, searching directories recursively
   --limit N    Return at most N matches (default 10)
   --profile    Choose balanced (default), performance, style or segment
@@ -39,6 +43,9 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), Error> {
     let mut args = env::args_os().skip(1).peekable();
+    if args.next_if(|a| a == "--check-key").is_some() {
+        return check_key(args);
+    }
     if args.next_if(|a| a == "--similar").is_some() {
         return search::run(args);
     }
@@ -76,6 +83,42 @@ fn run() -> Result<(), Error> {
     let mut stdout = BufWriter::new(io::stdout().lock());
     write_report(&mut stdout, &report, waveform)?;
     stdout.flush()?;
+    Ok(())
+}
+
+fn check_key(mut args: impl ExactSizeIterator<Item = std::ffi::OsString>) -> Result<(), Error> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected --check-key SECONDS FILE.wav with positive whole seconds and a seekable file",
+        )
+    };
+    let seconds = args
+        .next()
+        .and_then(|v| v.to_str()?.parse::<u32>().ok())
+        .filter(|&v| v > 0)
+        .ok_or_else(invalid)?;
+    let path = args
+        .next()
+        .filter(|v| v != "-" && args.len() == 0)
+        .ok_or_else(invalid)?;
+    let result = check_wav_key(BufReader::new(File::open(path)?), seconds)?;
+    let mut out = io::stdout().lock();
+    writeln!(out, "{{")?;
+    writeln!(out, "  \"key\": {},", key_json(result.key()))?;
+    writeln!(out, "  \"seconds_per_estimate\": {seconds},")?;
+    write!(out, "  \"estimates\": ")?;
+    array(
+        &mut out,
+        result.estimates.iter().map(|t| {
+            format!(
+                "{{\"key\": {}, \"key_confidence\": {}}}",
+                key_json(t.key),
+                t.confidence
+            )
+        }),
+    )?;
+    writeln!(out, "\n}}")?;
     Ok(())
 }
 
@@ -148,6 +191,10 @@ fn array(
     write!(out, "]")
 }
 
+fn key_json(key: Option<Key>) -> String {
+    key.map_or_else(|| "null".into(), |k| format!("\"{k}\""))
+}
+
 // All strings are built from fixed labels. No file names or user text enter the JSON.
 fn write_report(out: &mut impl Write, r: &Report, waveform: bool) -> io::Result<()> {
     writeln!(out, "{{")?;
@@ -169,10 +216,7 @@ fn write_report(out: &mut impl Write, r: &Report, waveform: bool) -> io::Result<
     write!(out, ",\n  \"chroma\": ")?;
     array(out, r.tonality.chroma.iter())?;
     writeln!(out, ",")?;
-    match r.tonality.key {
-        Some(key) => writeln!(out, "  \"key\": \"{key}\",")?,
-        None => writeln!(out, "  \"key\": null,")?,
-    }
+    writeln!(out, "  \"key\": {},", key_json(r.tonality.key))?;
     writeln!(out, "  \"key_confidence\": {},", r.tonality.confidence)?;
     let m = &r.metrics;
     writeln!(out, "  \"metrics\": {{")?;

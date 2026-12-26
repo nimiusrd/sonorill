@@ -2,7 +2,7 @@
 
 import argparse
 from collections import Counter, defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager
 import hashlib
 import io
 import json
@@ -322,7 +322,9 @@ def guitarset_segments(names, recordings, annotations, development, excerpts):
     return result
 
 
-def guitarset(root, development=False, excerpts=None):
+@contextmanager
+def guitarset_source(root, development=False):
+    """Share validation, eligibility and tie ordering across the two sampling methods."""
     audio = root / "audio_mono-mic.zip"
     notes = root / "annotation.zip"
     for path, expected in [(audio, "275966d6610ac34999b58426beb119c3"),
@@ -342,6 +344,11 @@ def guitarset(root, development=False, excerpts=None):
                 raise ValueError("expected 160 development recordings")
         # Avoid sorting ties by the lead-sheet name.
         random.Random(42).shuffle(names)
+        yield names, recordings, annotations
+
+
+def guitarset(root, development=False, excerpts=None):
+    with guitarset_source(root, development) as (names, recordings, annotations):
         if excerpts is not None:
             return guitarset_segments(names, recordings, annotations, development, excerpts)
         labels, reports, rankings = analyze(

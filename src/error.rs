@@ -12,6 +12,8 @@ pub enum Error {
     PartialFrame,
     /// A PCM sample was NaN or infinite.
     NonFiniteSample,
+    /// A key check requires two disjoint sets of four nonempty slices.
+    InvalidKeyBudget,
     /// The WAV container is malformed or uses an unsupported encoding.
     Wav(&'static str),
     /// An error reading the input, including truncated WAV data.
@@ -27,6 +29,9 @@ impl fmt::Display for Error {
             Self::EmptyInput => f.write_str("no audio frames"),
             Self::PartialFrame => f.write_str("incomplete audio frame"),
             Self::NonFiniteSample => f.write_str("non-finite PCM sample"),
+            Self::InvalidKeyBudget => f.write_str(
+                "each key estimate needs at least four frames and at most half the recording",
+            ),
             Self::Wav(reason) => write!(f, "WAV: {reason}"),
             Self::Io(e) => e.fmt(f),
         }
