@@ -2,7 +2,8 @@
 
 [日本語](README.ja.md)
 
-See [parallel keys, arrangements and cross-album retrieval](parallel-keys.md) for the latest results.
+See [tonic estimation and cross-album search](tonic-albums.md) for the latest results.
+The preceding report covers [parallel keys, arrangements and cross-album retrieval](parallel-keys.md).
 Earlier reports measure [loop accuracy and search by excerpt position](loop-accuracy.md).
 The [loop stability comparison](loop-stability.md) introduced the complete-cycle key estimator.
 The [short excerpts and retrieval across works](short-excerpts.md) report includes held-out players and works.

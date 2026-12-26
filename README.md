@@ -65,9 +65,11 @@ For example, pass `SimilarityWeights::STYLE` as the last argument to
 features across profiles. `sound` ignores the BPM comparison. `style` ignores
 absolute chroma and does not classify genres.
 
-Try `arrangement` for versions that follow a similar sequence of sections.
-For different passages with similar instrumentation and production, try
-`sound`. See the [comparison on recorded versions](evaluation/parallel-keys.md).
+Try `arrangement` for [versions with similar sections](evaluation/parallel-keys.md).
+For different pieces with similar instrumentation and production, try
+`sound`. In a [cross-album check](evaluation/tonic-albums.md), it retrieved
+the other song by the same artist in the top five for 80 of 270 queries
+among 124–135 candidates. The analyzer only uses the audio.
 Use `--work-map` to look for other works. It excludes all versions of the
 query work, including arrangements.
 
@@ -90,7 +92,7 @@ query with `SimilarityWeights::for_segment(&query)`. All candidates then
 use those weights.
 
 For `timbre`, changes in the relative amplitudes of 24 bands contribute
-up to 75% of the component score. Three quarters of the change distance
+up to 75% of the base spectral score. Three quarters of the change distance
 compares bands at the same frequencies. The rest compares the sorted
 amounts of change. For example, movement concentrated in one band still
 looks similar when the instrument plays in another register. When both
@@ -134,27 +136,34 @@ recording goes from 32 to 64 seconds. The excerpt limit above also applies.
 - `structure` considers whether the levels rise and fall together. Nearly
   flat levels have little influence. A large difference in duration can
   halve the support from aligned level changes.
-- `timbre` also uses mel-frequency cepstral coefficients (MFCCs) when both
-  recordings support them. The factor is `0.875 + 0.125 × MFCC similarity`.
-  This requires at least 22,050 Hz, sufficient FFT resolution and at
-  least two windows with energy in the measured frequency range.
+- `timbre` uses mel-frequency cepstral coefficients (MFCCs) when both
+  recordings support them. Short clips use the spectral score multiplied
+  by `0.875 + 0.125 × MFCC similarity`. With enough context, the comparison
+  shifts to 12.5% spectral score, 50% spectral envelope and 37.5% shared
+  variation between nearby MFCCs. The transition uses the same duration
+  limits as `harmony`. Without the correlations, the short-clip formula
+  still applies. MFCCs require at least 22,050 Hz, sufficient FFT resolution
+  and at least two windows with energy in the measured frequency range.
 
 In Rust, `report.texture.mfcc` holds means and standard deviations of 19
-coefficients and `report.texture.pitch_contour` summarizes pitch movement
-in 16 sections. Both have fixed size and are `None` when unavailable.
-`Mfcc::from_stats` accepts external summaries. Compare statistics computed
-with matching filter banks and conventions. Excerpt scoring still needs
-`spectral_change` and `spectral_edges` on both recordings.
+coefficients. `mfcc_correlations` describes how 51 pairs of orders change
+together. `pitch_contour` summarizes pitch movement in 16 sections.
+Each has fixed size and is `None` when unavailable.
+`Mfcc::from_stats` accepts external means and spreads. Compare statistics
+computed with matching filter banks and conventions. If you replace `mfcc`
+with imported statistics, clear `mfcc_correlations` too. Excerpt scoring
+still needs `spectral_change` and `spectral_edges` on both recordings.
 
-**Rust compatibility** matters for existing `Texture` struct literals.
-Add `mfcc: None` and `pitch_contour: None` or use `..Texture::default()`
+**Existing Rust code** that builds `Texture` with struct literals can add
+`mfcc_correlations: None` or use `..Texture::default()`
 to supply missing fields. A `Report` can still use `texture: Default::default()`.
 The CLI JSON fields are unchanged.
 
 Use either `--profile` or `--weights` once. Custom weights take integers
-from 0 to 65535 and require at least one positive weight. Omitted weights become zero. Missing BPM or chroma in either track
-gives a `null` component. The score is the weighted mean of available
-components. Candidates with no comparable weighted features are omitted.
+from 0 to 65535 and require at least one positive weight. Omitted weights
+become zero. Missing BPM or chroma in either track gives a `null` component.
+The score is the weighted mean of available components. Candidates with
+no comparable weighted features are omitted.
 
 Directory searches include `.wav` files recursively, ignoring extension case
 and skipping symlinks within directories. Search uses UTF-8 paths, excludes
@@ -374,6 +383,11 @@ classes stays nearly constant. This adjustment tapers from six seconds to
 zero at eight seconds. A passage can be in a different key from the whole
 piece. Analyze the full recording when you need its global key.
 
+For recordings over 20 seconds with four or more prominent pitch classes,
+the estimator compares each possible tonic across the recording and near
+the ending. This evidence grows to full strength at 26 seconds and applies
+equally to the major and minor candidates for each tonic.
+
 For **parallel keys** such as C major and C minor, the estimator may
 reconsider the mode once the tonic is established and at least four pitch
 classes stand out. For ordinary recordings it compares the sixths and
@@ -405,7 +419,9 @@ or adding samples changes the cycle. Use ordinary analysis for a song excerpt
 with a meaningful ending.
 
 The loop estimator uses separate major and minor profiles. It gives the
-tonic more weight and treats the seam as an arbitrary cut. For relative
+tonic more weight and treats the seam as an arbitrary cut. With four or
+more prominent pitch classes, it checks whether a recurring bass note
+also has support from the root, third and fifth across the cycle. For relative
 keys sharing a scale, such as C major and A minor, it also compares the
 lowest clear pitch across windows. When all seven degrees and several
 simultaneous notes are present, the bass under the supporting chords
@@ -452,6 +468,10 @@ cargo tree --frozen -e all
 
 The dependency tree should contain only Sonorill. The test suite generates its
 own signals and WAV fixtures. Cargo forbids unsafe code in all targets.
+
+[Tonic estimation and cross-album search](evaluation/tonic-albums.md)
+compares correct tonics, full keys, stability after moving a cut and
+retrieval of other songs on different albums from decoded audio.
 
 [Parallel keys, alternate arrangements and cross-album retrieval](evaluation/parallel-keys.md)
 covers major/minor errors, stability across cuts, two-way retrieval of
