@@ -1,7 +1,7 @@
 """Retrieve other works sharing an independent label. Only anonymous counts leave this script."""
 
 import argparse
-from collections import defaultdict, namedtuple
+from collections import Counter, defaultdict, namedtuple
 import csv
 import json
 from math import comb, log2
@@ -266,7 +266,49 @@ def tempo_only(reports):
     return order
 
 
-def evaluate(source, guitarset=False, *, baseline=None, permutations=0, splits=False):
+def by_work(entries, rankings, query_gallery):
+    """Select the first ranked recording per other work, as in find_similar_by_work.
+
+    One reference recording of every work must belong to query_gallery.
+    Artist or other relevance labels must be consistent within a work.
+    """
+    anchors = [i for i, e in enumerate(entries) if e.gallery == query_gallery]
+    works = [entries[i] for i in anchors]
+    index = {e.work: i for i, e in enumerate(works)}
+    if len(index) != len(works) or any(e.work not in index for e in entries):
+        raise ValueError("query gallery must contain exactly one recording of every work")
+    if any(works[index[e.work]].label != e.label for e in entries):
+        raise ValueError("different labels for recordings of the same work")
+    counts = Counter(e.label for e in works)
+    grouped, raw = {}, {}
+    for name, order in rankings.items():
+        rows = []
+        totals = dict(eligible_queries=0, query_work_first=0, distinct_other_in_top5=0,
+                      top1_hits=0, top5_hits=0)
+        for i in anchors:
+            q = entries[i]
+            ids = [index[entries[j].work] for j in order[i]]
+            own = index[q.work]
+            rows.append(list(dict.fromkeys(j for j in ids if j != own)))
+            if counts[q.label] < 2:
+                continue
+            first = ids[:CUTOFF]
+            hits = [j != own and works[j].label == q.label for j in first]
+            totals["eligible_queries"] += 1
+            totals["query_work_first"] += int(bool(first) and first[0] == own)
+            totals["distinct_other_in_top5"] += len(set(first) - {own})
+            totals["top1_hits"] += int(bool(hits) and hits[0])
+            totals["top5_hits"] += int(any(hits))
+        grouped[name] = rows
+        raw[name] = totals
+    return works, grouped, raw
+
+
+def evaluate(source, guitarset=False, *, baseline=None, permutations=0, splits=False,
+             query_gallery=None):
+    if guitarset and query_gallery is not None:
+        raise ValueError("select a query gallery only for a local manifest")
+
     def run(executable):
         if not guitarset:
             return analyze(files, executable=executable)
@@ -290,11 +332,19 @@ def evaluate(source, guitarset=False, *, baseline=None, permutations=0, splits=F
             raise ValueError("recording order changed during comparison")
         previous = profiles(old_reports, old_rankings)
 
+    pooled = {}
+    if query_gallery is not None:
+        pooled["source_recordings"] = len(entries)
+        if previous is not None:
+            _, previous, pooled["previous_ungrouped"] = by_work(entries, previous, query_gallery)
+        entries, current, pooled["ungrouped"] = by_work(entries, current, query_gallery)
+
     def measure(queries=None, pool=None, shuffles=0):
         return score(entries, current, other_player if guitarset else None, shuffles,
                      previous=previous, query_ids=queries, pool_ids=pool)
 
     result = measure(shuffles=permutations)
+    result.update(pooled)
     if baseline is not None:
         result["identical_rankings"] = old_rankings == rankings
     if splits:
@@ -314,7 +364,10 @@ if __name__ == "__main__":
     parser.add_argument("--permutations", type=int, default=0, help="shuffle labels by work")
     parser.add_argument("--splits", action="store_true",
                         help="also restrict queries and galleries by player or work")
+    parser.add_argument("--query-gallery",
+                        help="query one local gallery against all recordings, keeping one hit per work")
     args = parser.parse_args()
     result = evaluate(args.source, args.corpus == "guitarset",
-                      baseline=args.baseline, permutations=args.permutations, splits=args.splits)
+                      baseline=args.baseline, permutations=args.permutations, splits=args.splits,
+                      query_gallery=args.query_gallery)
     print(json.dumps(result, indent=2, allow_nan=False))

@@ -7,13 +7,52 @@ import unittest
 from unittest.mock import patch
 
 from different import (
-    Entry, averages, chance, evaluate, guitar_labels, held_out, local_entries, metrics,
+    Entry, averages, by_work, chance, evaluate, guitar_labels, held_out, local_entries, metrics,
     other_player, score, shuffled_hits, tempo_only,
 )
 from test_versions import wav
 
 
 class DifferentWorkTests(unittest.TestCase):
+    def test_pooling_excludes_own_versions_before_truncating_and_uses_the_best_version(self):
+        entries = [Entry(i, t, "a") for i, t in enumerate("xxbcde")]
+        entries += [Entry(i, entries[i].label, "b") for i in (0, 1, 2)]
+        # Query 0 sees its own alternate, two copies of work 2, and only
+        # then the matching alternate of work 1 outside the raw top five.
+        order = [[6, 8, 2, 3, 4, 7, 5, 1], [6, 0]] + [[] for _ in range(7)]
+        works, ranked, raw = by_work(entries, {"s": order}, "a")
+        self.assertEqual(ranked["s"][:2], [[2, 3, 4, 1, 5], [0]])
+        self.assertEqual(raw["s"], {
+            "eligible_queries": 2, "query_work_first": 1, "distinct_other_in_top5": 4,
+            "top1_hits": 1, "top5_hits": 1,
+        })
+        result = score(works, ranked)
+        self.assertEqual(result["profiles"]["s"]["queries"]["hit5"], 1)
+        self.assertEqual(result["profiles"]["s"]["queries"]["top1"], 0.5)
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            by_work(entries, {}, "b")
+        with self.assertRaisesRegex(ValueError, "different labels"):
+            by_work([*entries, Entry(2, "y", "c")], {}, "a")
+        with self.assertRaisesRegex(ValueError, "local"):
+            evaluate(None, guitarset=True, query_gallery="a")
+
+    @patch("different.local_entries", return_value=[])
+    @patch("different.analyze")
+    def test_mixed_gallery_baseline_uses_the_same_works_and_raw_query_count(self, analyze, _):
+        entries = [Entry(i, i // 2, g) for g in ("a", "b") for i in range(6)]
+        reports = [{"bpm": None} for _ in entries]
+        raw = [[i + 6, i ^ 1] for i in range(6)] + [[] for _ in range(6)]
+        new = entries, reports, {"sound": raw}
+        old = entries, reports, {"default": [[] for _ in entries]}
+        analyze.side_effect = [new, old]
+        result = evaluate(None, baseline=Path("old"), query_gallery="a")
+        self.assertEqual(result["source_recordings"], 12)
+        self.assertEqual(result["works"], 6)
+        self.assertEqual(result["ungrouped"]["sound"]["query_work_first"], 6)
+        self.assertEqual(result["previous_ungrouped"]["default"]["eligible_queries"], 6)
+        self.assertEqual(result["top1_changes"]["sound_vs_default"]["gained"], 6)
+        self.assertEqual(result["profiles"]["sound"]["queries"]["top1"], 1)
+
     def test_chance_matches_all_possible_relevance_orders(self):
         for n in (5, 7):
             for r in range(1, n + 1):
