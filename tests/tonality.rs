@@ -367,3 +367,36 @@ fn ending_evidence_respects_clock_gain_channel_polarity_and_chunk_boundaries() {
         }
     }
 }
+
+#[test]
+fn short_excerpts_distinguish_simultaneous_notes_from_the_same_notes_apart() {
+    // The two fixtures use the same note counts, durations and ending.
+    // Only the grouping changes. In C / Am, E–G sounds together in the
+    // first, D–F in the second. These are regression probes for partial
+    // chords, not independent labels for arbitrary musical phrases.
+    for (i, &tonic) in PITCH_CLASSES.iter().enumerate() {
+        let c = 48 + i as u8;
+        let (a, b, d, e, f, g) = (c - 3, c - 1, c + 2, c + 4, c + 5, c + 7);
+        let major: [&[u8]; 6] = [&[a], &[e, g], &[d], &[f], &[b], &[c, e]];
+        let minor: [&[u8]; 6] = [&[a], &[d, f], &[e], &[g], &[b], &[c, e]];
+        for (notes, mode, root) in [
+            (major, Mode::Major, tonic),
+            (minor, Mode::Minor, PITCH_CLASSES[(i + 9) % 12]),
+        ] {
+            let rate = 11_025;
+            let mut analyzer = Analyzer::new(rate, 1).unwrap();
+            for chord in notes {
+                let hz: Vec<_> = chord.iter().copied().map(pitch).collect();
+                let mut clip = tones(rate, &hz, rate as usize * 3 / 4);
+                let frames = clip.len();
+                for (j, sample) in clip.iter_mut().enumerate() {
+                    let t = j.min(frames - j) as f32 / rate as f32;
+                    *sample *= (16.0 * t).min(1.0) * 0.3 * chord.len() as f32;
+                }
+                analyzer.process(&clip).unwrap();
+            }
+            let t = analyzer.finish().unwrap().tonality;
+            assert_eq!(t.key, Some(Key { tonic: root, mode }), "{t:?}");
+        }
+    }
+}

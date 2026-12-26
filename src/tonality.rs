@@ -80,7 +80,7 @@ impl Tonality {
         Some(Self::summarize(chroma, None))
     }
 
-    fn summarize(chroma: [f64; 12], audio: Option<&ChromaAccumulator>) -> Self {
+    fn summarize(chroma: [f64; 12], audio: Option<(&ChromaAccumulator, f64)>) -> Self {
         let estimate = estimate_key(&chroma, audio);
         Self {
             chroma,
@@ -141,11 +141,14 @@ impl KeyCheck {
     }
 }
 
+const MIN_PEAK_SHARE: f64 = 0.01;
+
 #[derive(Default)]
 pub(crate) struct ChromaAccumulator {
     weights: [f64; 12],
     roots: [f64; 12],
     ending: [f64; 12],
+    partial: PartialChords,
     peak_power: f64,
     peaks: Vec<(f64, f64)>,
 }
@@ -159,7 +162,7 @@ impl ChromaAccumulator {
         // Ignore diffuse energy and sidelobes of dominant tones, especially
         // where the input starts or ends partway through a window.
         let strongest = power.iter().copied().fold(0.0, f64::max);
-        let threshold = (total * 0.01).max(strongest * 0.04);
+        let threshold = (total * MIN_PEAK_SHARE).max(strongest * 0.04);
         // Keep at most 100 peaks per window, in ascending frequency order.
         self.peaks.clear();
         let mut folded = [0.0; 12];
@@ -215,6 +218,7 @@ impl ChromaAccumulator {
             self.roots[i] += weight;
             self.ending[i] = self.ending[i] * decay + weight;
         }
+        self.partial.add(folded, level * level);
     }
 
     pub(crate) fn finish(self, frames: u64, rate: u32, reference_power: f64) -> Tonality {
@@ -231,7 +235,8 @@ impl ChromaAccumulator {
                 ..Tonality::default()
             };
         }
-        Tonality::summarize(chroma, Some(&self))
+        let seconds = frames as f64 / f64::from(rate);
+        Tonality::summarize(chroma, Some((&self, seconds)))
     }
 
     fn relative_evidence(&self) -> [f64; 12] {
@@ -251,6 +256,59 @@ impl ChromaAccumulator {
             let root = |n: usize| self.roots[(i + n) % 12] / all;
             close + 0.5 * (root(0) + root(7) - root(2) - root(9))
         })
+    }
+}
+
+// A short excerpt need not end on its tonic. Keep evidence about pairs
+// that actually sounded together, which the pooled chroma cannot recover.
+#[derive(Default)]
+struct PartialChords {
+    pairs: [f64; 12],
+    amplitude: f64,
+    cardinality: [f64; 13],
+}
+
+impl PartialChords {
+    fn add(&mut self, folded: [f64; 12], weight: f64) {
+        let a = folded.map(f64::sqrt);
+        // Count pitch classes above the peak picker's 1% power floor.
+        // Loudness changes alone should not imply a different chord size.
+        let notes = folded.iter().filter(|&&p| p > MIN_PEAK_SHARE).count();
+        self.cardinality[notes] += weight;
+        for (i, pair) in self.pairs.iter_mut().enumerate() {
+            // Geometric means require both notes of a minor third or a
+            // perfect fifth, while tolerating different instrument levels.
+            let interval = |n: usize| (a[i] * a[(i + n) % 12]).sqrt();
+            *pair += weight * (interval(3) + interval(7));
+        }
+        self.amplitude += weight * a.iter().sum::<f64>();
+    }
+
+    fn refine(&self, major: &mut [f64; 12], minor: &mut [f64; 12], seconds: f64) {
+        if seconds >= 8.0 || self.amplitude == 0.0 {
+            return;
+        }
+        // Uniform voicings already give the profiles and cadence good
+        // evidence. Fade out as one chord size accounts for 50–75% of
+        // the weighted windows, and as the clip grows from 6 to 8 s.
+        let peak = self.cardinality.iter().copied().fold(0.0, f64::max);
+        let share = peak / self.cardinality.iter().sum::<f64>();
+        let variable = (3.0 - 4.0 * share).clamp(0.0, 1.0);
+        let short = ((8.0 - seconds) / 2.0).min(1.0);
+        // Shrink the effect of isolated pairs in mostly monophonic audio.
+        let mass = self.pairs.iter().sum::<f64>() + 0.2 * self.amplitude;
+        for (i, score) in major.iter_mut().enumerate() {
+            let j = (i + 9) % 12;
+            // For C major / A minor, contrast pairs starting on E and G
+            // with those on B, G# and D (notes of E7). Partly offset the
+            // tonic preference already present in the two profiles.
+            let p = |n: usize| self.pairs[(i + n) % 12] / mass;
+            let balance = p(4) + p(7) - p(11) - p(8) - 1.5 * p(2) + 0.5 * (p(9) - p(0));
+            let gap = (*score - minor[j]).abs();
+            let change = short * variable * balance.clamp(-0.15, 0.15) / (1.0 + 3.0 * gap);
+            *score += change;
+            minor[j] -= change;
+        }
     }
 }
 
@@ -279,7 +337,10 @@ fn correlations(roots: &[f64; 12], norm: f64, mut profile: [f64; 12], bonus: f64
     })
 }
 
-fn estimate_key(chroma: &[f64; 12], audio: Option<&ChromaAccumulator>) -> Option<(Key, f64)> {
+fn estimate_key(
+    chroma: &[f64; 12],
+    audio: Option<(&ChromaAccumulator, f64)>,
+) -> Option<(Key, f64)> {
     // Reject isolated notes, dyads and near-uniform distributions before
     // correlation, which would otherwise amplify tiny deviations.
     let (_, spread) = centered(chroma);
@@ -290,7 +351,7 @@ fn estimate_key(chroma: &[f64; 12], audio: Option<&ChromaAccumulator>) -> Option
         return None;
     }
 
-    let (roots, bonus) = if let Some(signal) = audio {
+    let (roots, bonus) = if let Some((signal, _)) = audio {
         // Compress sustained bass and lead lines after counting simultaneous notes.
         (signal.roots.map(|v| v.powf(0.4)), 0.0)
     } else {
@@ -305,7 +366,7 @@ fn estimate_key(chroma: &[f64; 12], audio: Option<&ChromaAccumulator>) -> Option
     }
     let mut major = correlations(&values, norm, MAJOR, bonus);
     let mut minor = correlations(&values, norm, MINOR, bonus);
-    if let Some(signal) = audio.filter(|_| prominent > 3) {
+    if let Some((signal, seconds)) = audio.filter(|_| prominent > 3) {
         for (i, support) in signal.relative_evidence().into_iter().enumerate() {
             let j = (i + 9) % 12;
             // Reduce the influence of the ending as the profiles separate.
@@ -315,6 +376,7 @@ fn estimate_key(chroma: &[f64; 12], audio: Option<&ChromaAccumulator>) -> Option
             major[i] += change;
             minor[j] -= change;
         }
+        signal.partial.refine(&mut major, &mut minor, seconds);
     }
 
     let mut winner = None;
@@ -349,4 +411,52 @@ fn estimate_key(chroma: &[f64; 12], audio: Option<&ChromaAccumulator>) -> Option
     // Discount close calls until the top two fits differ by 0.2.
     let confidence = best * (margin / 0.2).min(1.0);
     Some((winner?, confidence.clamp(0.0, 1.0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pair_correction_is_bounded_and_fades_without_changing_the_pair_mean() {
+        let mut partial = PartialChords::default();
+        for (notes, weight) in [(&[4, 7][..], 1.0), (&[0][..], 1.0)] {
+            let mut folded = [0.0; 12];
+            for &n in notes {
+                folded[n] = 1.0 / notes.len() as f64;
+            }
+            partial.add(folded, weight);
+        }
+        let refine = |s| {
+            let mut maj = [0.0; 12];
+            let mut min = [0.0; 12];
+            partial.refine(&mut maj, &mut min, s);
+            for i in 0..12 {
+                assert_eq!(maj[i], -min[(i + 9) % 12]);
+                assert!(maj[i].abs() <= 0.15);
+            }
+            maj[0]
+        };
+        assert!(refine(6.0) > 0.0);
+        assert_eq!(refine(4.0), refine(6.0));
+        assert_eq!(refine(7.0), refine(6.0) / 2.0);
+        assert_eq!(refine(8.0), 0.0);
+        assert_eq!(refine(60.0), 0.0);
+    }
+
+    #[test]
+    fn a_fixed_number_of_voices_keeps_the_cadence_score_at_any_gain() {
+        let mut partial = PartialChords::default();
+        for (i, gain) in [(4, 1.0), (1, 0.25), (2, 0.125)] {
+            let mut folded = [0.0; 12];
+            folded[i] = 0.4;
+            folded[i + 3] = 0.15;
+            partial.add(folded, gain);
+        }
+        let mut maj = [0.72; 12];
+        let mut min = [0.74; 12];
+        partial.refine(&mut maj, &mut min, 4.0);
+        assert_eq!(maj, [0.72; 12]);
+        assert_eq!(min, [0.74; 12]);
+    }
 }
