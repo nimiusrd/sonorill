@@ -55,7 +55,7 @@ impl Tonality {
     /// Use this to pool chroma from disjoint excerpts. The caller chooses
     /// how much each excerpt contributes. This scores the supplied balance
     /// directly, without additional compression. With PCM, prefer [crate::Analyzer],
-    /// which can also use co-occurring notes and the level of each window.
+    /// which can also use co-occurring notes, window levels and the ending.
     ///
     /// A negative or non-finite bin returns `None`. A valid distribution can
     /// still have no key. All-zero input gives [Tonality::default].
@@ -77,16 +77,11 @@ impl Tonality {
         let scaled = bins.map(|x| x / maximum);
         let sum = scaled.iter().sum::<f64>();
         let chroma = scaled.map(|x| x / sum);
-        // A pooled histogram has lost the simultaneous thirds and fifths
-        // that support chord roots in the audio path. As the effective
-        // number of classes grows beyond six, put more weight on the tonic.
-        let diversity = 1.0 / chroma.iter().map(|v| v * v).sum::<f64>();
-        let tonic_bonus = 0.25 * (diversity - 6.0).max(0.0);
-        Some(Self::summarize(chroma, &chroma, tonic_bonus))
+        Some(Self::summarize(chroma, None))
     }
 
-    fn summarize(chroma: [f64; 12], roots: &[f64; 12], tonic_bonus: f64) -> Self {
-        let estimate = estimate_key(&chroma, roots, tonic_bonus);
+    fn summarize(chroma: [f64; 12], audio: Option<&ChromaAccumulator>) -> Self {
+        let estimate = estimate_key(&chroma, audio);
         Self {
             chroma,
             key: estimate.map(|(key, _)| key),
@@ -150,6 +145,7 @@ impl KeyCheck {
 pub(crate) struct ChromaAccumulator {
     weights: [f64; 12],
     roots: [f64; 12],
+    ending: [f64; 12],
     peak_power: f64,
     peaks: Vec<(f64, f64)>,
 }
@@ -203,6 +199,9 @@ impl ChromaAccumulator {
         }
         // Compress the overall level more than the balance within a chord.
         let level = total.sqrt().sqrt().sqrt();
+        // The hop is half an FFT, i.e. 0.5 / bin_hz seconds, even after
+        // decimation. Give the ending evidence a two-second half-life.
+        let decay = (-0.25 / bin_hz).exp2();
         for (i, energy) in folded.iter().enumerate() {
             let strength = level * energy.powf(0.75);
             self.weights[i] += strength;
@@ -212,7 +211,9 @@ impl ChromaAccumulator {
             let fifth = folded[(i + 7) % 12];
             // Favor clearly sounded chords over quiet tails. After
             // accumulation we compress the per-class totals separately.
-            self.roots[i] += strength * level * (1.0 + (fifth + 0.6 * third).sqrt().sqrt());
+            let weight = strength * level * (1.0 + (fifth + 0.6 * third).sqrt().sqrt());
+            self.roots[i] += weight;
+            self.ending[i] = self.ending[i] * decay + weight;
         }
     }
 
@@ -230,9 +231,26 @@ impl ChromaAccumulator {
                 ..Tonality::default()
             };
         }
-        // Compress persistent bass notes and loud lead lines so the weaker
-        // scale degrees can still distinguish neighboring keys.
-        Tonality::summarize(chroma, &self.roots.map(|x| x.powf(0.4)), 0.0)
+        Tonality::summarize(chroma, Some(&self))
+    }
+
+    fn relative_evidence(&self) -> [f64; 12] {
+        let all = self.roots.iter().sum::<f64>();
+        let tail = self.ending.iter().sum::<f64>();
+        if all == 0.0 || tail == 0.0 {
+            return [0.0; 12];
+        }
+        std::array::from_fn(|i| {
+            // Index each pair by its major tonic. C major and A minor
+            // share C and E in their tonic triads. G vs A distinguishes
+            // them, with weaker support from F vs G# in G7 vs E7.
+            let end = |n: usize| self.ending[(i + n) % 12] / tail;
+            let close = end(7) - end(9) + 0.5 * (end(5) - end(8));
+            // On the circle of fifths, C–G and D–A are the sides of
+            // the path between these tonics. Retain whole-track evidence.
+            let root = |n: usize| self.roots[(i + n) % 12] / all;
+            close + 0.5 * (root(0) + root(7) - root(2) - root(9))
+        })
     }
 }
 
@@ -248,7 +266,20 @@ fn centered(values: &[f64; 12]) -> ([f64; 12], f64) {
     (deviations, norm)
 }
 
-fn estimate_key(chroma: &[f64; 12], roots: &[f64; 12], tonic_bonus: f64) -> Option<(Key, f64)> {
+fn correlations(roots: &[f64; 12], norm: f64, mut profile: [f64; 12], bonus: f64) -> [f64; 12] {
+    profile[0] += bonus;
+    let (template, length) = centered(&profile);
+    std::array::from_fn(|root| {
+        template
+            .iter()
+            .enumerate()
+            .map(|(i, weight)| weight * roots[(root + i) % 12])
+            .sum::<f64>()
+            / (norm * length)
+    })
+}
+
+fn estimate_key(chroma: &[f64; 12], audio: Option<&ChromaAccumulator>) -> Option<(Key, f64)> {
     // Reject isolated notes, dyads and near-uniform distributions before
     // correlation, which would otherwise amplify tiny deviations.
     let (_, spread) = centered(chroma);
@@ -259,19 +290,39 @@ fn estimate_key(chroma: &[f64; 12], roots: &[f64; 12], tonic_bonus: f64) -> Opti
         return None;
     }
 
-    let (values, norm) = centered(roots);
+    let (roots, bonus) = if let Some(signal) = audio {
+        // Compress sustained bass and lead lines after counting simultaneous notes.
+        (signal.roots.map(|v| v.powf(0.4)), 0.0)
+    } else {
+        // A pooled histogram has lost the co-occurrences and the ending.
+        // Give the tonic more weight in broad distributions.
+        let diversity = 1.0 / chroma.iter().map(|v| v * v).sum::<f64>();
+        (*chroma, 0.25 * (diversity - 6.0).max(0.0))
+    };
+    let (values, norm) = centered(&roots);
     if norm == 0.0 {
         return None;
     }
+    let mut major = correlations(&values, norm, MAJOR, bonus);
+    let mut minor = correlations(&values, norm, MINOR, bonus);
+    if let Some(signal) = audio.filter(|_| prominent > 3) {
+        for (i, support) in signal.relative_evidence().into_iter().enumerate() {
+            let j = (i + 9) % 12;
+            // Reduce the influence of the ending as the profiles separate.
+            // Bound each adjustment so a single chord cannot dominate.
+            let gap = (major[i] - minor[j]).abs();
+            let change = (0.25 * support / (1.0 + 10.0 * gap)).clamp(-0.05, 0.05);
+            major[i] += change;
+            minor[j] -= change;
+        }
+    }
+
     let mut winner = None;
-    let mut best = -1.0;
-    let mut second = -1.0;
-    for (mode, mut profile, third) in [(Mode::Major, MAJOR, 4), (Mode::Minor, MINOR, 3)] {
-        profile[0] += tonic_bonus;
-        let (template, length) = centered(&profile);
-        for (root, tonic) in PITCH_CLASSES.iter().enumerate() {
+    let mut best = f64::NEG_INFINITY;
+    let mut second = f64::NEG_INFINITY;
+    for (mode, scores, third) in [(Mode::Major, major, 4), (Mode::Minor, minor, 3)] {
+        for (root, &score) in scores.iter().enumerate() {
             // Three prominent notes must support a complete tonic triad.
-            // An augmented chord, for instance, has no unique root.
             if prominent == 3
                 && [0, third, 7]
                     .into_iter()
@@ -279,18 +330,15 @@ fn estimate_key(chroma: &[f64; 12], roots: &[f64; 12], tonic_bonus: f64) -> Opti
             {
                 continue;
             }
-            let correlation = template
-                .iter()
-                .enumerate()
-                .map(|(i, weight)| weight * values[(root + i) % 12])
-                .sum::<f64>()
-                / (norm * length);
-            if correlation > best {
+            if score > best {
                 second = best;
-                best = correlation;
-                winner = Some(Key { tonic, mode });
-            } else if correlation > second {
-                second = correlation;
+                best = score;
+                winner = Some(Key {
+                    tonic: PITCH_CLASSES[root],
+                    mode,
+                });
+            } else if score > second {
+                second = score;
             }
         }
     }

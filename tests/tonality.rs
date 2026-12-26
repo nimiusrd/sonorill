@@ -302,3 +302,68 @@ fn key_check_partitions_budget_without_overlap_or_rounding_loss() {
         }
     }
 }
+
+fn cadence_pair(rate: u32, major: u8, close_minor: bool) -> Vec<f32> {
+    // Both orders contain the same four triads. Only the final V–I or
+    // V–i movement indicates which member of the relative pair closes it.
+    let mut chords = [
+        [major - 3, major, major + 4],
+        [major - 8, major - 4, major - 1],
+        [major - 5, major - 1, major + 2],
+        [major, major + 4, major + 7],
+    ];
+    if close_minor {
+        chords.reverse();
+    }
+    let mut samples = Vec::new();
+    for notes in chords {
+        let mut chord = tones(rate, &notes.map(pitch), 2 * rate as usize);
+        for (i, sample) in chord.iter_mut().enumerate() {
+            let t = i as f32 / rate as f32;
+            *sample *= (10.0 * t.min(2.0 - t)).min(1.0);
+        }
+        samples.extend(chord);
+    }
+    samples
+}
+
+#[test]
+fn relative_keys_follow_the_closing_cadence_in_every_transposition() {
+    for (i, tonic) in PITCH_CLASSES.iter().enumerate() {
+        for (minor, offset, mode) in [(false, 0, Mode::Major), (true, 9, Mode::Minor)] {
+            let audio = cadence_pair(11_025, 48 + i as u8, minor);
+            let t = analyze(11_025, &audio);
+            assert_eq!(
+                t.key,
+                Some(Key {
+                    tonic: PITCH_CLASSES[(i + offset) % 12],
+                    mode
+                }),
+                "{tonic} major, close_minor={minor}: {t:?}"
+            );
+            assert!(t.confidence > 0.0 && t.confidence <= 1.0);
+        }
+    }
+}
+
+#[test]
+fn ending_evidence_respects_clock_gain_channel_polarity_and_chunk_boundaries() {
+    for rate in [8_000, 11_025, 44_100, 48_000] {
+        for minor in [false, true] {
+            let audio = cadence_pair(rate, 48, minor);
+            let mut stereo = Analyzer::new(rate, 2).unwrap();
+            let interleaved: Vec<_> = audio.iter().flat_map(|v| [*v / 8.0, -*v / 8.0]).collect();
+            for part in interleaved.chunks(317) {
+                stereo.process(part).unwrap();
+            }
+            stereo.process(&vec![0.0; 2 * rate as usize]).unwrap();
+            let t = stereo.finish().unwrap().tonality;
+            let expected = if minor { "A minor" } else { "C major" };
+            assert_eq!(
+                t.key.map(|k| k.to_string()).as_deref(),
+                Some(expected),
+                "{rate} Hz"
+            );
+        }
+    }
+}
