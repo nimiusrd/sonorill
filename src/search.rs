@@ -2,8 +2,8 @@
 
 use crate::number;
 use sonorill::{
-    Analyzer, Error, Match, SimilarityWeights, TrackFeatures, analyze_wav, find_similar,
-    find_similar_by_work,
+    Analyzer, Error, Match, SimilarityWeights, TrackFeatures, analyze_wav, find_diverse,
+    find_diverse_by_work, find_similar, find_similar_by_work,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -51,11 +51,19 @@ enum Selection {
 
 pub fn run(args: impl Iterator<Item = OsString>) -> Result<(), Error> {
     let mut args = args.peekable();
+    let mut diverse = false;
     let mut selection = None;
     let mut map_path = None;
     let mut limit = 10;
     while let Some(arg) = args.peek().and_then(|a| a.to_str()) {
         match arg {
+            "--diverse" => {
+                if diverse {
+                    return Err(invalid("specify --diverse only once").into());
+                }
+                args.next();
+                diverse = true;
+            }
             "--limit" => {
                 args.next();
                 limit = args
@@ -147,10 +155,19 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<(), Error> {
             Id(&'a str),
             File(&'a Path),
         }
-        find_similar_by_work(&tracks, &query, limit, weights, |path| {
-            map.get(path)
-                .map_or(Work::File(path), |name| Work::Id(name))
-        })
+        fn lookup<'a>(map: &'a BTreeMap<PathBuf, String>) -> impl Fn(&'a PathBuf) -> Work<'a> {
+            move |path| {
+                map.get(path)
+                    .map_or(Work::File(path), |name| Work::Id(name))
+            }
+        }
+        if diverse {
+            find_diverse_by_work(&tracks, &query, limit, weights, lookup(map))
+        } else {
+            find_similar_by_work(&tracks, &query, limit, weights, lookup(map))
+        }
+    } else if diverse {
+        find_diverse(&tracks, &query, limit, weights)
     } else {
         find_similar(&tracks, &query, limit, weights)
     };

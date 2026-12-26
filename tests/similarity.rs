@@ -553,3 +553,117 @@ fn a_short_query_prefers_matching_contrast_and_complexity_to_positional_order() 
     let same_duration = |id: &str| full.similarity(&library[id], weights).unwrap().score;
     assert!(same_duration("different") > same_duration("reversed"));
 }
+
+#[test]
+fn a_varied_shortlist_keeps_the_closest_hit_and_the_original_scores() {
+    use sonorill::{find_diverse, find_diverse_by_work};
+    let mut report = analyze(&tone(440.0));
+    let mut track = |energy| {
+        report.metrics.energy = energy;
+        report.features().unwrap()
+    };
+    let tracks = BTreeMap::from([
+        (0, track(0.5)),
+        (1, track(0.625)),
+        (2, track(0.625)),
+        (3, track(0.34375)),
+        (4, track(0.34375)),
+        (5, track(0.875)),
+    ]);
+    let weights = SimilarityWeights {
+        energy: 1,
+        ..SimilarityWeights::ZERO
+    };
+    let sorted = find_similar(&tracks, &0, 5, weights);
+    let picks = find_diverse(&tracks, &0, usize::MAX, weights);
+    assert_eq!(picks[0], sorted[0]);
+    assert_eq!(
+        picks.iter().map(|m| *m.id).collect::<Vec<_>>(),
+        [1, 3, 2, 4, 5]
+    );
+    assert!(picks[1].similarity.score < picks[2].similarity.score);
+    for hit in &picks {
+        assert_eq!(
+            Some(hit.similarity),
+            tracks[&0].similarity(&tracks[hit.id], weights)
+        );
+    }
+    for limit in 0..=5 {
+        assert_eq!(find_diverse(&tracks, &0, limit, weights), picks[..limit]);
+        assert_eq!(
+            find_diverse_by_work(&tracks, &0, limit, weights, |k| k),
+            picks[..limit]
+        );
+    }
+    assert!(find_diverse(&tracks, &9, 5, weights).is_empty());
+    assert!(find_diverse(&tracks, &0, 5, SimilarityWeights::ZERO).is_empty());
+}
+
+#[test]
+fn diverse_selection_remembers_every_pick_and_groups_before_comparing() {
+    use sonorill::find_diverse_by_work;
+    let mut report = analyze(&tone(330.0));
+    let mut track = |energy, pitch| {
+        report.metrics.energy = energy;
+        report.tonality.chroma = [0.0; 12];
+        report.tonality.chroma[..2].copy_from_slice(&[pitch, 1.0 - pitch]);
+        report.features().unwrap()
+    };
+    let tracks = BTreeMap::from([
+        ("q1", track(0.5, 0.5)),
+        ("q2", track(0.5, 0.5)),
+        ("a1", track(0.75, 0.5)),
+        ("a2", track(0.75, 0.5)),
+        ("b1", track(0.75, 0.5)),
+        ("c1", track(0.0, 0.5)),
+        ("c2", track(0.5, 0.1875)),
+        ("d1", track(0.21875, 0.5)),
+    ]);
+    let weights = SimilarityWeights {
+        energy: 1,
+        harmony: 1,
+        ..SimilarityWeights::ZERO
+    };
+    let search = |limit| find_diverse_by_work(&tracks, &"q1", limit, weights, |id| &id[..1]);
+    // d1 is the second pick. Another copy of a1 must still be penalized
+    // after d1, and c2 must represent work c before selection starts.
+    let result = search(99);
+    assert_eq!(
+        result.iter().map(|hit| *hit.id).collect::<Vec<_>>(),
+        ["a1", "d1", "c2", "b1"]
+    );
+    assert_eq!(search(2), result[..2]);
+    assert!(search(0).is_empty());
+}
+
+#[test]
+fn unmeasured_overlap_cannot_penalize_a_diverse_pick() {
+    use sonorill::find_diverse;
+    let mut report = analyze(&tone(440.0));
+    report.rhythm.bpm = Some(120.0);
+    let query = report.features().unwrap();
+    report.rhythm.bpm = None;
+    let harmony = report.features().unwrap();
+    report.tonality.chroma = [0.0; 12];
+    let unavailable = report.features().unwrap();
+    report.rhythm.bpm = Some(110.0);
+    let tempo = report.features().unwrap();
+    let weights = SimilarityWeights {
+        tempo: 1,
+        harmony: 1,
+        ..SimilarityWeights::ZERO
+    };
+    assert!(harmony.similarity(&tempo, weights).is_none());
+    let tracks = BTreeMap::from([
+        (0, query),
+        (1, harmony),
+        (2, harmony),
+        (3, tempo),
+        (4, unavailable),
+    ]);
+    let result = find_diverse(&tracks, &0, 10, weights);
+    assert_eq!(
+        result.iter().map(|hit| *hit.id).collect::<Vec<_>>(),
+        [1, 3, 2]
+    );
+}

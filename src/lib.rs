@@ -29,7 +29,8 @@ pub use error::Error;
 pub use metrics::{Metrics, SECTIONS};
 pub use rhythm::Rhythm;
 pub use similarity::{
-    Match, Similarity, SimilarityWeights, TrackFeatures, find_similar, find_similar_by_work,
+    Match, Similarity, SimilarityWeights, TrackFeatures, find_diverse, find_diverse_by_work,
+    find_similar, find_similar_by_work,
 };
 pub use spectrum::{BAND_EDGES_HZ, FFT_SIZE, Spectrum};
 pub use texture::Texture;

@@ -321,6 +321,7 @@ pub struct Match<'a, K> {
 /// Return at most `limit` other tracks, best score first, breaking ties by ascending ID.
 /// An unknown query or a query with no comparable candidates returns an empty list.
 /// To exclude alternate recordings of the same work, use [find_similar_by_work].
+/// To discourage redundant results after the first hit, use [find_diverse].
 ///
 /// ```
 /// use sonorill::{Analyzer, find_similar, SimilarityWeights};
@@ -345,10 +346,19 @@ pub fn find_similar<'a, K: Ord>(
     limit: usize,
     weights: SimilarityWeights,
 ) -> Vec<Match<'a, K>> {
+    best_matches(track_matches(tracks, query, limit, weights), limit)
+}
+
+fn track_matches<'a, K: Ord>(
+    tracks: &'a BTreeMap<K, TrackFeatures>,
+    query: &K,
+    limit: usize,
+    weights: SimilarityWeights,
+) -> Vec<Match<'a, K>> {
     let Some(seed) = tracks.get(query).filter(|_| limit > 0) else {
         return Vec::new();
     };
-    let hits: Vec<_> = tracks
+    tracks
         .iter()
         .filter(|(id, _)| *id != query)
         .filter_map(|(id, track)| {
@@ -357,8 +367,7 @@ pub fn find_similar<'a, K: Ord>(
                 similarity: seed.similarity(track, weights)?,
             })
         })
-        .collect();
-    best_matches(hits, limit)
+        .collect()
 }
 
 /// Find other works when several tracks may represent the same piece.
@@ -394,6 +403,16 @@ pub fn find_similar_by_work<'a, K: Ord, W: Ord>(
     weights: SimilarityWeights,
     work_id: impl Fn(&'a K) -> W,
 ) -> Vec<Match<'a, K>> {
+    best_matches(work_matches(tracks, query, limit, weights, work_id), limit)
+}
+
+fn work_matches<'a, K: Ord, W: Ord>(
+    tracks: &'a BTreeMap<K, TrackFeatures>,
+    query: &K,
+    limit: usize,
+    weights: SimilarityWeights,
+    work_id: impl Fn(&'a K) -> W,
+) -> Vec<Match<'a, K>> {
     let Some((key, seed)) = tracks.get_key_value(query).filter(|_| limit > 0) else {
         return Vec::new();
     };
@@ -416,7 +435,75 @@ pub fn find_similar_by_work<'a, K: Ord, W: Ord>(
             *hit = Match { id, similarity };
         }
     }
-    best_matches(best.into_values().collect(), limit)
+    best.into_values().collect()
+}
+
+/// Prefer a varied shortlist while keeping the first hit from [find_similar].
+///
+/// Each subsequent pick maximizes its query score minus one quarter of its
+/// highest similarity to a previous pick. All comparisons use `weights`.
+/// Missing comparisons impose no penalty. Ties prefer the smaller ID.
+/// Scores describe the original query and can increase between picks.
+///
+/// This uses linear scratch space and up to `limit` passes over the candidates.
+/// Use a small limit for large collections. See [find_diverse_by_work] to
+/// exclude other versions of the same work.
+pub fn find_diverse<'a, K: Ord>(
+    tracks: &'a BTreeMap<K, TrackFeatures>,
+    query: &K,
+    limit: usize,
+    weights: SimilarityWeights,
+) -> Vec<Match<'a, K>> {
+    let hits = track_matches(tracks, query, limit, weights);
+    diverse_matches(tracks, hits, limit, weights)
+}
+
+/// Select as in [find_diverse] after grouping as in [find_similar_by_work].
+/// Only each work's closest recording to the query competes for a place.
+/// All versions of the query work are excluded before the first pick.
+pub fn find_diverse_by_work<'a, K: Ord, W: Ord>(
+    tracks: &'a BTreeMap<K, TrackFeatures>,
+    query: &K,
+    limit: usize,
+    weights: SimilarityWeights,
+    work_id: impl Fn(&'a K) -> W,
+) -> Vec<Match<'a, K>> {
+    let hits = work_matches(tracks, query, limit, weights, work_id);
+    diverse_matches(tracks, hits, limit, weights)
+}
+
+fn diverse_matches<'a, K: Ord>(
+    tracks: &'a BTreeMap<K, TrackFeatures>,
+    hits: Vec<Match<'a, K>>,
+    limit: usize,
+    weights: SimilarityWeights,
+) -> Vec<Match<'a, K>> {
+    let count = limit.min(hits.len());
+    let mut selected = Vec::with_capacity(count);
+    // Store just the strongest overlap with any pick. One new comparison
+    // per remaining track per step avoids a quadratic table of scores.
+    let mut remaining: Vec<_> = hits
+        .into_iter()
+        .map(|hit| (&tracks[hit.id], hit, 0.0_f64))
+        .collect();
+    while selected.len() < count {
+        let (index, _, _) = remaining
+            .iter()
+            .enumerate()
+            .map(|(i, (_, hit, overlap))| (i, hit.id, hit.similarity.score - 0.25 * overlap))
+            .max_by(|a, b| a.2.total_cmp(&b.2).then_with(|| b.1.cmp(a.1)))
+            .expect("at least one candidate remains");
+        let (anchor, hit, _) = remaining.swap_remove(index);
+        selected.push(hit);
+        if selected.len() < count {
+            for (track, _, overlap) in &mut remaining {
+                if let Some(pair) = anchor.similarity(track, weights) {
+                    *overlap = overlap.max(pair.score);
+                }
+            }
+        }
+    }
+    selected
 }
 
 fn best_matches<K: Ord>(mut hits: Vec<Match<'_, K>>, limit: usize) -> Vec<Match<'_, K>> {
