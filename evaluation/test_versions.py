@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 import wave
 
-from versions import evaluate, key_stability, recordings, score, section_score, sections
+from versions import both_directions, evaluate, key_stability, recordings, score, section_score, sections
 
 
 def wav(path, value):
@@ -76,6 +76,31 @@ class VersionsTest(unittest.TestCase):
         })
         with self.assertRaises(ValueError):
             key_stability(current, previous[:-1])
+
+    def test_swapping_pairs_keeps_unpaired_records_and_the_gallery_size(self):
+        labels = [(i, "pair", role) for i in (0, 1) for role in ("query", "candidate")]
+        labels.extend((i, "", "candidate") for i in (2, 3, 4))
+        reports = [
+            {"rate": 10, "frames": 100, "key": None, "bpm": None, "key_conf": 0.0,
+             "metrics": [0] * 8, "chroma": [0] * 12} for _ in labels
+        ]
+        reports[1].update(rate=20, frames=198)
+        reports[3].update(rate=20, frames=199)
+        order = [[1], [3, 4, 0], [3], [0, 2], [], [], []]
+        result = both_directions(labels, reports, {"default": order},
+                                 previous_rankings={"default": [[] for _ in labels]})
+        self.assertEqual(result["forward"]["all"]["default"]["top1"], 2)
+        self.assertEqual(result["forward"]["changes"]["default"]["top1"]["gained"], 2)
+        back = result["reverse"]
+        self.assertEqual(back["changes"]["default"]["top1"]["gained"], 0)
+        self.assertEqual(back["changes"]["default"]["hit5"]["gained"], 2)
+        self.assertEqual(back["all"]["default"]["candidates"], 5)
+        self.assertEqual(back["all"]["default"]["top1"], 0)
+        self.assertEqual(back["all"]["default"]["mrr"], 0.5)
+        for bucket in ("under_1pct", "at_least_1pct"):
+            self.assertEqual(back["by_duration"]["pair"][bucket]["pairs"], 1)
+        with self.assertRaisesRegex(ValueError, "whole"):
+            evaluate(None, clips=True, both=True)
 
     def test_too_few_eligible_clips_cannot_fill_a_top_five(self):
         with self.assertRaisesRegex(ValueError, "five distinct"):

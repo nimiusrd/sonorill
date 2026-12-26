@@ -13,31 +13,32 @@ from benchmark import HELD_OUT_PLAYERS, analyze, guitarset_source, style
 from versions import pcm_digest
 
 Entry = namedtuple("Entry", "work label gallery")
-PROFILES = ("default", "performance", "sound", "style", "segment", "timbre_only")
+PROFILES = ("default", "arrangement", "performance", "sound", "style", "segment", "timbre_only")
 CUTOFF = 5
 DISCOUNTS = [1 / log2(i + 2) for i in range(CUTOFF)]
 
 
-def local_entries(source):
+def local_entries(source, *, entry_type=Entry):
     """One representative per work per candidate pool. Exclude the query work across pools."""
     items, used, audio = [], set(), set()
     with source.open(encoding="utf-8-sig", newline="") as stream:
         rows = csv.reader(stream, delimiter="\t", strict=True)
-        if next(rows, None) != ["work", "label", "gallery", "wav"]:
-            raise ValueError("expected work, label, gallery and wav columns")
+        columns = [*entry_type._fields, "wav"]
+        if next(rows, None) != columns:
+            raise ValueError(f"expected {', '.join(columns)} columns")
         for number, row in enumerate(rows, 2):
-            if len(row) != 4 or not all(v.strip() for v in row):
+            if len(row) != len(columns) or not all(v.strip() for v in row):
                 raise ValueError(f"missing fields on line {number}")
-            work, label, gallery, path = (v.strip() for v in row)
-            if (work, gallery) in used:
+            entry = entry_type(*(v.strip() for v in row[:-1]))
+            if (entry.work, entry.gallery) in used:
                 raise ValueError(f"duplicate work in one gallery on line {number}")
-            path = source.parent / path
+            path = source.parent / row[-1].strip()
             digest = pcm_digest(path)
             if digest in audio:
                 raise ValueError(f"duplicate PCM on line {number}")
-            used.add((work, gallery))
+            used.add((entry.work, entry.gallery))
             audio.add(digest)
-            items.append((Entry(work, label, gallery), path))
+            items.append((entry, path))
     random.Random(42).shuffle(items)
     return items
 

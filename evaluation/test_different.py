@@ -191,7 +191,7 @@ class DifferentWorkTests(unittest.TestCase):
         entries = [Entry(str(i), str(i % 2), "g") for i in range(30)]
         rows = [{"bpm": None} for _ in entries]
         order = [list(range(30)) for _ in entries]
-        current = entries, rows, {"default": order, "sound": order}
+        current = entries, rows, {"default": order, "sound": order, "arrangement": order}
         old = entries, rows, {"default": order}
         analyze.side_effect = [current, old]
         results = evaluate(None, baseline=Path("old"), splits=True)
@@ -202,6 +202,8 @@ class DifferentWorkTests(unittest.TestCase):
         self.assertEqual(results["held_out_queries"]["queries"], 10)
         self.assertEqual(results["top1_changes"]["default"]["omit_one_label_lift"], [0, 0])
         self.assertNotIn("sound", results["previous_profiles"])
+        self.assertIn("arrangement", results["profiles"])
+        self.assertNotIn("arrangement", results["top1_changes"])
         analyze.side_effect = [current, (entries[::-1], rows, old[2])]
         with self.assertRaisesRegex(ValueError, "order changed"):
             evaluate(None, baseline=Path("old"))
