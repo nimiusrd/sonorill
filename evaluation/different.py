@@ -1,0 +1,254 @@
+"""Retrieve other works sharing an independent label. Only anonymous counts leave this script."""
+
+import argparse
+from collections import defaultdict, namedtuple
+import csv
+import json
+from math import comb, log2
+from pathlib import Path
+import random
+from statistics import mean
+
+from benchmark import analyze, guitarset_source, style
+from versions import pcm_digest
+
+Entry = namedtuple("Entry", "work label gallery")
+PROFILES = ("default", "performance", "style", "segment", "timbre_only")
+CUTOFF = 5
+DISCOUNTS = [1 / log2(i + 2) for i in range(CUTOFF)]
+
+
+def local_entries(source):
+    """One representative per work per candidate pool. Exclude the query work across pools."""
+    items, used, audio = [], set(), set()
+    with source.open(encoding="utf-8-sig", newline="") as stream:
+        rows = csv.reader(stream, delimiter="\t", strict=True)
+        if next(rows, None) != ["work", "label", "gallery", "wav"]:
+            raise ValueError("expected work, label, gallery and wav columns")
+        for number, row in enumerate(rows, 2):
+            if len(row) != 4 or not all(v.strip() for v in row):
+                raise ValueError(f"missing fields on line {number}")
+            work, label, gallery, path = (v.strip() for v in row)
+            if (work, gallery) in used:
+                raise ValueError(f"duplicate work in one gallery on line {number}")
+            path = source.parent / path
+            digest = pcm_digest(path)
+            if digest in audio:
+                raise ValueError(f"duplicate PCM on line {number}")
+            used.add((work, gallery))
+            audio.add(digest)
+            items.append((Entry(work, label, gallery), path))
+    random.Random(42).shuffle(items)
+    return items
+
+
+def guitar_labels(names):
+    """Group the two tempo/key variants of each numbered progression as one work."""
+    by_work = defaultdict(set)
+    for name in names:
+        _, lead, _ = name.split("_")
+        by_work[lead.split("-")[0]].add(lead)
+    variants = {}
+    for leads in by_work.values():
+        if len(leads) != 2:
+            raise ValueError("expected two variants for each numbered progression")
+        for i, lead in enumerate(sorted(leads, key=lambda t: int(t.split("-")[1]))):
+            variants[lead] = i
+    rows = []
+    for name in names:
+        player, lead, role = name.split("_")
+        rows.append(Entry(lead.split("-")[0], style(lead), (player, role, variants[lead])))
+    return rows
+
+
+def other_player(query, gallery):
+    player, role, _ = query.gallery
+    return gallery[0] != player and gallery[1] == role
+
+
+def metrics(flags, relevant):
+    """Missing or unrankable candidates are misses, including in the AP denominator."""
+    hits = [i for i, flag in enumerate(flags, 1) if flag]
+    early = [i for i in hits if i <= CUTOFF]
+    ideal = sum(DISCOUNTS[:relevant])
+    return {
+        "top1": float(bool(hits) and hits[0] == 1),
+        "hit5": float(bool(early)),
+        "precision5": len(early) / CUTOFF,
+        "ndcg5": sum(DISCOUNTS[i - 1] for i in early) / ideal,
+        "map": sum(j / i for j, i in enumerate(hits, 1)) / relevant,
+    }
+
+
+def chance(n, r):
+    """Expected metrics for a uniformly shuffled complete ranking, without replacement."""
+    p = r / n
+    harmonic = sum(1 / i for i in range(1, n + 1))
+    return {
+        "top1": p,
+        "hit5": 1 - comb(n - r, CUTOFF) / comb(n, CUTOFF),
+        "precision5": p,
+        "ndcg5": p * sum(DISCOUNTS) / sum(DISCOUNTS[:r]),
+        "map": (harmonic + (r - 1) * (n - harmonic) / (n - 1)) / n,
+    }
+
+
+def averages(rows):
+    return {key: mean(item[key] for item in rows) for key in rows[0]}
+
+
+def summarize(pairs, reference):
+    """Average galleries within queries. Reweight labels to check class imbalance."""
+    labels = defaultdict(list)
+    margins = defaultdict(list)
+    records = []
+    for q, rows in pairs.items():
+        values = averages(rows)
+        records.append(values)
+        labels[q.label].append(values)
+        margins[q.label].append(values["top1"] - reference[q]["top1"])
+    result = {
+        "queries": averages(records),
+        "macro_labels": averages([averages(v) for v in labels.values()]),
+    }
+    if len(labels) > 1:
+        # Remove queries of one label at a time. The galleries stay fixed.
+        total = sum(map(sum, margins.values()))
+        omitted = [(total - sum(v)) / (len(records) - len(v)) for v in margins.values()]
+        result["omit_one_label_top1_lift"] = [min(omitted), max(omitted)]
+    return result
+
+
+def shuffled_hits(entries, first, repeats):
+    """Shuffle complete work labels across fixed rankings, including singleton queries.
+
+    Preserve all recordings of each work together, even when labels vary by gallery.
+    Count hits instead of treating repeated rankings as independent trials.
+    """
+    galleries = list(dict.fromkeys(e.gallery for e in entries))
+    works = defaultdict(dict)
+    for i, entry in enumerate(entries):
+        works[entry.work][entry.gallery] = i
+    if any(len(items) != len(galleries) for items in works.values()):
+        raise ValueError("label shuffling requires the same works in every gallery")
+    positions = [[items[g] for g in galleries] for items in works.values()]
+    labels = [entry.label for entry in entries]
+    blocks = [[labels[i] for i in group] for group in positions]
+
+    def hits(pairs):
+        return sum(labels[i] == labels[j] for i, j in pairs)
+
+    observed = {p: hits(pairs) for p, pairs in first.items()}
+    rng = random.Random(42)
+    draws = {p: [] for p in first}
+    for _ in range(repeats):
+        rng.shuffle(blocks)
+        for group, values in zip(positions, blocks, strict=True):
+            for i, label in zip(group, values, strict=True):
+                labels[i] = label
+        for profile, pairs in first.items():
+            draws[profile].append(hits(pairs))
+    return {p: {
+        "observed": observed[p],
+        "repeats": repeats,
+        "at_least_observed": sum(x >= observed[p] for x in values),
+        "p95": sorted(values)[(95 * repeats - 1) // 100],
+    } for p, values in draws.items()}
+
+
+def score(entries, rankings, accept=None, permutations=0):
+    """Score only pools with a possible match and report all excluded query counts."""
+    if permutations < 0:
+        raise ValueError("negative permutation count")
+    pools = defaultdict(set)
+    for i, entry in enumerate(entries):
+        pools[entry.gallery].add(i)
+    for pool in pools.values():
+        if len({entries[j].work for j in pool}) != len(pool):
+            raise ValueError("a work appears twice in a gallery")
+    rows = {p: defaultdict(list) for p in ["random", *rankings]}
+    first = {p: [] for p in rankings}
+    sizes, matches, eligible = [], [], set()
+    skipped = 0
+    for i, q in enumerate(entries):
+        for gallery, pool in pools.items():
+            if accept is not None and not accept(q, gallery):
+                continue
+            candidates = {j for j in pool if entries[j].work != q.work}
+            n = len(candidates)
+            if n < CUTOFF:
+                raise ValueError("need at least five other works per gallery")
+            r = sum(entries[j].label == q.label for j in candidates)
+            if permutations:
+                # Singletons can become eligible under a new label assignment.
+                for name, order in rankings.items():
+                    top = next((j for j in order[i] if j in candidates), None)
+                    if top is not None:
+                        first[name].append((i, top))
+            if r == 0:
+                skipped += 1
+                continue
+            eligible.add(i)
+            sizes.append(n)
+            matches.append(r)
+            rows["random"][q].append(chance(n, r))
+            for name, order in rankings.items():
+                flags = [entries[j].label == q.label for j in order[i] if j in candidates]
+                rows[name][q].append(metrics(flags, r))
+    if not sizes:
+        raise ValueError("no query has a matching label on a different work")
+    reference = {q: averages(items) for q, items in rows["random"].items()}
+    result = {
+        "recordings": len(entries), "works": len({q.work for q in entries}),
+        "labels": len({q.label for q in entries}), "eligible_queries": len(eligible),
+        "eligible_labels": len({entries[i].label for i in eligible}),
+        "trials": len(sizes), "no_match_trials": skipped,
+        "candidates": [min(sizes), max(sizes)], "relevant": [min(matches), max(matches)],
+        "profiles": {name: summarize(data, reference) for name, data in rows.items()},
+    }
+    if permutations:
+        result["shuffled_top1_hits"] = shuffled_hits(entries, first, permutations)
+    return result
+
+
+def tempo_only(reports):
+    """Rank by absolute log-tempo difference. Missing BPM cannot match."""
+    bpms = [(i, log2(r["bpm"])) for i, r in enumerate(reports) if r["bpm"] is not None]
+    order = [[] for _ in reports]
+    for i, tempo in bpms:
+        order[i] = [j for _, j in sorted((abs(v - tempo), j) for j, v in bpms if j != i)]
+    return order
+
+
+def evaluate(source, guitarset=False, *, baseline=None, permutations=0):
+    def run(executable):
+        if not guitarset:
+            return analyze(files, executable=executable)
+        with guitarset_source(source) as (names, audio, _):
+            items = ((entry, audio.read(name + "_mic.wav"))
+                     for name, entry in zip(names, guitar_labels(names), strict=True))
+            return analyze(items, executable=executable)
+
+    files = None if guitarset else local_entries(source)
+    entries, reports, rankings = run(None)
+    profiles = {p: rankings[p] for p in PROFILES}
+    profiles["tempo_only"] = tempo_only(reports)
+    result = score(entries, profiles, other_player if guitarset else None, permutations)
+    if baseline is not None:
+        old_entries, _, old_rankings = run(baseline)
+        if old_entries != entries:
+            raise ValueError("recording order changed during comparison")
+        result["identical_rankings"] = old_rankings == rankings
+    return result
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("corpus", choices=["local", "guitarset"])
+    parser.add_argument("source", type=Path, help="private TSV or a GuitarSet directory")
+    parser.add_argument("--baseline", type=Path, help="earlier examples/evaluate binary")
+    parser.add_argument("--permutations", type=int, default=0, help="shuffle labels by work")
+    args = parser.parse_args()
+    result = evaluate(args.source, args.corpus == "guitarset",
+                      baseline=args.baseline, permutations=args.permutations)
+    print(json.dumps(result, indent=2, allow_nan=False))

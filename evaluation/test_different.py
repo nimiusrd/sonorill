@@ -1,0 +1,101 @@
+"""Checks for retrieval across works, including exact random-ranking expectations."""
+
+from itertools import combinations
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from different import (
+    Entry, averages, chance, guitar_labels, local_entries, metrics, other_player, score, shuffled_hits, tempo_only,
+)
+from test_versions import wav
+
+
+class DifferentWorkTests(unittest.TestCase):
+    def test_chance_matches_all_possible_relevance_orders(self):
+        for n in (5, 7):
+            for r in range(1, n + 1):
+                observed = averages([
+                    metrics([i in hits for i in range(n)], r)
+                    for hits in combinations(range(n), r)
+                ])
+                for name, predicted in chance(n, r).items():
+                    self.assertAlmostEqual(observed[name], predicted)
+
+    def test_same_work_excluded_even_in_another_gallery(self):
+        entries = [Entry(i, i // 2, g) for g in range(2) for i in range(6)]
+        # All rankings contain only the other recording of the same work.
+        order = [[(i + 6) % 12] for i in range(12)]
+        result = score(entries, {"empty": order})
+        self.assertEqual((result["works"], result["trials"]), (6, 24))
+        self.assertEqual(result["candidates"], [5, 5])
+        self.assertEqual(result["relevant"], [1, 1])
+        self.assertEqual(result["profiles"]["empty"]["queries"]["hit5"], 0)
+        self.assertEqual(result["profiles"]["random"]["queries"]["top1"], 0.2)
+
+    def test_singletons_are_candidates_and_missing_results_are_misses(self):
+        entries = [Entry(i, label, 0) for i, label in enumerate("aaabbc")]
+        order = [[1], [2], [0], [], [], []]
+        result = score(entries, {"partial": order})
+        self.assertEqual((result["eligible_queries"], result["no_match_trials"]), (5, 1))
+        profile = result["profiles"]["partial"]
+        self.assertEqual(profile["queries"]["top1"], 3 / 5)
+        self.assertEqual(profile["macro_labels"]["top1"], 0.5)
+        self.assertEqual(profile["queries"]["map"], 3 / 10)
+        self.assertAlmostEqual(profile["queries"]["precision5"], 3 / 25)
+        low, high = profile["omit_one_label_top1_lift"]
+        self.assertAlmostEqual(low, -0.2)
+        self.assertAlmostEqual(high, 0.6)
+        with self.assertRaisesRegex(ValueError, "no query"):
+            score([Entry(i, i, 0) for i in range(6)], {})
+        with self.assertRaisesRegex(ValueError, "five"):
+            score(entries[:5], {})
+
+    def test_permutation_moves_a_works_labels_together(self):
+        # Every work has opposite labels across the two galleries. Shuffling
+        # the recordings individually would make some of these pairs match.
+        entries = [Entry(i, (i + g) % 2, g) for g in range(2) for i in range(6)]
+        pairs = {"sample": [(i, i + 6) for i in range(6)]}
+        result = shuffled_hits(entries, pairs, 17)["sample"]
+        self.assertEqual(result, {"repeats": 17, "observed": 0, "at_least_observed": 17, "p95": 0})
+        with self.assertRaisesRegex(ValueError, "same works"):
+            shuffled_hits(entries[:-1], pairs, 17)
+
+    def test_shuffle_recomputes_eligibility_for_singletons(self):
+        entries = [Entry(i, label, 0) for i, label in enumerate("aabcde")]
+        # After relabeling, a query that used to be a singleton can score.
+        order = [[], [], [3], [2], [5], [4]]
+        result = score(entries, {"p": order}, permutations=100)
+        self.assertEqual(result["eligible_queries"], 2)
+        counts = result["shuffled_top1_hits"]["p"]
+        self.assertEqual((counts["observed"], counts["p95"]), (0, 2))
+        self.assertEqual(result, score(entries, {"p": order}, permutations=100))
+
+    def test_guitar_variants_share_a_work_and_roles_do_not_mix(self):
+        rows = guitar_labels([
+            "00_BN1-90-C_comp", "01_BN1-132-A_comp", "00_BN2-80-D_comp", "02_BN2-114-F_solo",
+        ])
+        self.assertEqual(rows[0].work, rows[1].work)
+        self.assertEqual(rows[0].label, rows[2].label)
+        self.assertNotEqual(rows[0].work, rows[2].work)
+        self.assertTrue(other_player(rows[0], rows[1].gallery))
+        self.assertFalse(other_player(rows[0], rows[2].gallery))
+        self.assertFalse(other_player(rows[0], rows[3].gallery))
+
+    def test_missing_tempo_cannot_match(self):
+        tempos = [{"bpm": bpm} for bpm in [100, 75, 130, None]]
+        self.assertEqual(tempo_only(tempos), [[2, 1], [0, 2], [0, 1], []])
+
+    def test_private_manifest_checks_works_and_pcm(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            manifest = folder / "data.tsv"
+            wav(folder / "x.wav", 1)
+            wav(folder / "y.wav", 2)
+            head = "work\tlabel\tgallery\twav\na\tb\tc\tx.wav\n"
+            manifest.write_text(head + "a\tb\td\ty.wav\n")
+            self.assertIn((Entry("a", "b", "d"), folder / "y.wav"), local_entries(manifest))
+            for row in ("a\tx\tc\ty.wav", "z\tb\td\tx.wav", "z\t\td\ty.wav"):
+                manifest.write_text(head + row + "\n")
+                with self.assertRaises(ValueError):
+                    local_entries(manifest)
