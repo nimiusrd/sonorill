@@ -2,8 +2,8 @@
 
 use crate::texture::{BANDS, BINS};
 use crate::{
-    BAND_EDGES_HZ, Metrics, Mfcc, PITCH_CLASSES, PitchContour, Report, SECTIONS, SILENCE_PEAK,
-    Texture,
+    BAND_EDGES_HZ, Metrics, Mfcc, MfccCorrelations, PITCH_CLASSES, PitchContour, Report, SECTIONS,
+    SILENCE_PEAK, Texture,
 };
 use std::collections::BTreeMap;
 
@@ -22,6 +22,7 @@ pub struct TrackFeatures {
     ranked_change: [f64; BANDS],
     local: Option<LocalTimbre>,
     mfcc: Option<Mfcc>,
+    mfcc_correlations: Option<MfccCorrelations>,
     pitch_contour: Option<PitchContour>,
     activity: f64,
     onset_strength: f64,
@@ -53,6 +54,7 @@ impl Report {
                 ranked_change,
                 local: LocalTimbre::new(&self.texture),
                 mfcc: self.texture.mfcc,
+                mfcc_correlations: self.texture.mfcc_correlations,
                 pitch_contour: self.texture.pitch_contour,
                 activity,
                 onset_strength,
@@ -206,7 +208,8 @@ pub struct Similarity {
     /// Weighted mean over the available components.
     pub score: f64,
     /// Spectral changes, band overlap, brightness, bass and MFCCs. Includes
-    /// local spectral contrast for excerpts of much longer recordings.
+    /// local spectral contrast for excerpts of much longer recordings
+    /// and cepstral correlations for pairs of longer tracks.
     pub timbre: f64,
     /// Pitch-class overlap, if both tracks have chroma. Strongly aligned
     /// changes in longer recordings can partially compensate for a transposition.
@@ -415,22 +418,38 @@ impl TrackFeatures {
         }
     }
 
+    fn timbre(&self, other: &Self, shorter: f64, longer: f64, context: f64) -> f64 {
+        let spectral = self.spectral_balance(other, shorter, longer);
+        let (Some(x), Some(y)) = (&self.mfcc, &other.mfcc) else {
+            return spectral;
+        };
+        // A short excerpt can cover just one sound. Let the envelope
+        // discount a spectral match, with no reliance on joint motion.
+        let brief = || spectral * (0.875 + 0.125 * x.similarity(y));
+        if context == 0.0 {
+            return brief();
+        }
+        let (Some(a), Some(b)) = (&self.mfcc_correlations, &other.mfcc_correlations) else {
+            return brief();
+        };
+        let full = 0.125 * spectral + 0.5 * x.envelope_similarity(y) + 0.375 * a.similarity(b);
+        if context == 1.0 {
+            return full;
+        }
+        let short = brief();
+        short + context * (full - short)
+    }
+
     /// Compare two tracks. Returns None if every weighted component is unavailable
     /// or all weights are zero. Missing tempo or chroma never counts as agreement.
     pub fn similarity(&self, other: &Self, weights: SimilarityWeights) -> Option<Similarity> {
         let (a, b) = (&self.metrics, &other.metrics);
         let shorter = self.duration.min(other.duration);
         let longer = self.duration.max(other.duration);
-        let mut timbre = self.spectral_balance(other, shorter, longer);
-        if let (Some(x), Some(y)) = (&self.mfcc, &other.mfcc) {
-            // A second view of the envelope can discount a match, but
-            // cannot turn a poor spectral match into a good one.
-            timbre *= 0.875 + 0.125 * x.similarity(y);
-        }
-        // Allow enough time to observe several notes per section. Fade in
-        // ordered comparisons from two to four seconds per section.
+        // Fade in longer-term evidence from two to four seconds per section.
         let excerpt = excerpt_weight(shorter, longer);
         let ordered = (shorter / (2 * SECTIONS) as f64 - 1.0).clamp(0.0, 1.0) * (1.0 - excerpt);
+        let timbre = self.timbre(other, shorter, longer, ordered);
         let harmony = self.harmony(other, ordered);
         let tempo = self
             .bpm

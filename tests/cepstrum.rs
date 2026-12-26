@@ -31,16 +31,70 @@ fn cepstrum_survives_gain_polarity_and_incomplete_stereo_frames() {
         .collect();
     let mut mono = Analyzer::new(rate, 1).unwrap();
     mono.process(&input).unwrap();
-    let a = mono.finish().unwrap().texture.mfcc.unwrap();
+    let mono = mono.finish().unwrap().texture;
+    let a = mono.mfcc.unwrap();
     let mut stereo = Analyzer::new(rate, 2).unwrap();
     let scaled: Vec<_> = input.iter().flat_map(|x| [x / 8.0, -x / 8.0]).collect();
     for chunk in scaled.chunks(511) {
         stereo.process(chunk).unwrap();
     }
-    let b = stereo.finish().unwrap().texture.mfcc.unwrap();
+    let stereo = stereo.finish().unwrap().texture;
+    let b = stereo.mfcc.unwrap();
+    let correlations = mono.mfcc_correlations.unwrap();
+    assert_eq!(correlations, stereo.mfcc_correlations.unwrap());
+    assert!(correlations.values().iter().any(|&value| value != 0));
     assert!(a.std_dev().iter().any(|&v| v > 1.0));
     assert!(a.similarity(&b) > 1.0 - 1e-12);
     assert_eq!(Mfcc::from_stats(*a.mean(), *a.std_dev()), Some(a));
+}
+
+#[test]
+fn only_comparable_long_tracks_use_joint_motion_to_break_a_tie() {
+    use sonorill::{SimilarityWeights, find_similar};
+    use std::collections::BTreeMap;
+
+    let rate = 44_100;
+    let measure = |second| {
+        let signal: Vec<_> = (0..rate)
+            .map(|i| {
+                let hz = if i < rate / 2 { 220.0 } else { second };
+                (TAU * hz * i as f32 / rate as f32).sin()
+            })
+            .collect();
+        let mut analyzer = Analyzer::new(rate, 1).unwrap();
+        analyzer.process(&signal).unwrap();
+        analyzer.finish().unwrap()
+    };
+    let mut report = measure(330.0);
+    let a = report.texture.mfcc_correlations.unwrap();
+    let b = measure(1760.0).texture.mfcc_correlations.unwrap();
+    assert!(a.similarity(&b) < 1.0);
+    assert_eq!(a.similarity(&b), b.similarity(&a));
+    // Vary only the duration and the correlations. The marginal means,
+    // spreads and all other similarity components are identical.
+    let mut track = |seconds, correlations| {
+        report.frames = u64::from(rate) * seconds;
+        report.texture.mfcc_correlations = correlations;
+        report.features().unwrap()
+    };
+    let weights = SimilarityWeights {
+        timbre: 1,
+        ..SimilarityWeights::ZERO
+    };
+    let seed = track(64, Some(a));
+    let other = track(64, Some(b));
+    let timbre = |candidate| seed.similarity(&candidate, weights).unwrap().timbre;
+    let full = timbre(other);
+    assert!((full - (0.625 + 0.375 * a.similarity(&b))).abs() < 1e-12);
+    assert_eq!(full, other.similarity(&seed, weights).unwrap().timbre);
+    assert_eq!(timbre(track(64, None)), 1.0);
+    assert_eq!(timbre(track(32, Some(b))), 1.0);
+    assert!((timbre(track(48, Some(b))) - (1.0 + full) / 2.0).abs() < 1e-12);
+    assert_eq!(timbre(track(1024, Some(b))), 1.0);
+    let library = BTreeMap::from([(0, seed), (1, other), (2, seed)]);
+    let hits = find_similar(&library, &0, 2, weights);
+    assert_eq!(*hits[0].id, 2);
+    assert_eq!(hits[0].similarity.score, 1.0);
 }
 
 #[test]

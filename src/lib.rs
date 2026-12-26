@@ -27,7 +27,7 @@ mod tonality;
 mod wav;
 mod waveform;
 
-pub use cepstrum::{MFCC_COUNT, Mfcc};
+pub use cepstrum::{MFCC_COUNT, Mfcc, MfccCorrelations};
 pub use contour::PitchContour;
 pub use error::Error;
 pub use metrics::{Metrics, SECTIONS};

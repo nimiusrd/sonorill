@@ -8,6 +8,8 @@ const FILTERS: usize = 64;
 const CUTOFF: u32 = 11_025;
 /// Number of non-constant coefficients retained in [Mfcc].
 pub const MFCC_COUNT: usize = 19;
+const NEIGHBORS: usize = 3;
+const PAIRS: usize = NEIGHBORS * MFCC_COUNT - NEIGHBORS * (NEIGHBORS + 1) / 2;
 
 /// Means and population standard deviations of MFCCs 1 through 19.
 /// The constant coefficient (overall level) is omitted. Compare statistics
@@ -50,6 +52,47 @@ impl Mfcc {
             distance += (delta * delta + 4.0 * (a - b).powi(2)) / (a * a + b * b + floor);
         }
         (1.0 + 2.0 * distance / MFCC_COUNT as f64).recip()
+    }
+
+    // With enough context to compare motion separately, give the center
+    // and spread equal weight. Bound the influence of an outlying order
+    // (e.g. a large change in the overall spectral slope between mixes).
+    pub(crate) fn envelope_similarity(&self, other: &Self) -> f64 {
+        let mut distance = 0.0;
+        for i in 0..MFCC_COUNT {
+            let delta = f64::from(self.mean[i]) - f64::from(other.mean[i]);
+            let a = f64::from(self.std_dev[i]);
+            let b = f64::from(other.std_dev[i]);
+            let error = delta * delta + (a - b).powi(2);
+            let scale = a * a + b * b + 512.0 / (i + 1) as f64;
+            distance += error / (scale + 0.5 * error);
+        }
+        (1.0 + 4.0 * distance / MFCC_COUNT as f64).recip()
+    }
+}
+
+/// How adjacent cepstral coefficients vary together across windows.
+/// The 51 correlations use the same window weights as [Mfcc]. Each
+/// variance includes one extra unit to suppress nearly constant orders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MfccCorrelations([i8; PAIRS]);
+
+impl MfccCorrelations {
+    /// Signed correlations scaled by 127. For each order 2 through 19,
+    /// list up to three preceding orders, lowest first.
+    pub fn values(&self) -> &[i8] {
+        &self.0
+    }
+
+    /// Symmetric agreement in 0..=1. Identical correlations score one.
+    pub fn similarity(&self, other: &Self) -> f64 {
+        let distance: i32 = self
+            .0
+            .iter()
+            .zip(&other.0)
+            .map(|(&a, &b)| (i32::from(a) - i32::from(b)).pow(2))
+            .sum();
+        (1.0 + f64::from(distance) / (16.0 * 127.0 * 127.0)).recip()
     }
 }
 
@@ -120,6 +163,7 @@ pub(crate) struct Cepstrum {
     multiple: bool,
     mean: [f64; MFCC_COUNT],
     m2: [f64; MFCC_COUNT],
+    cross: [f64; PAIRS],
 }
 
 impl Cepstrum {
@@ -130,6 +174,7 @@ impl Cepstrum {
             multiple: false,
             mean: [0.0; MFCC_COUNT],
             m2: [0.0; MFCC_COUNT],
+            cross: [0.0; PAIRS],
         })
     }
 
@@ -154,12 +199,40 @@ impl Cepstrum {
         self.multiple = self.weight > 0.0;
         self.weight += weight;
         let fraction = weight / self.weight;
+        let mut deltas = [0.0; MFCC_COUNT];
+        let mut pair = 0;
         for (i, row) in basis().iter().enumerate() {
             let value = row.iter().zip(&energy).map(|(a, b)| a * b).sum::<f64>();
             let delta = value - self.mean[i];
+            deltas[i] = delta;
             self.mean[i] += fraction * delta;
             self.m2[i] += weight * delta * (value - self.mean[i]);
+            // Weighted covariance uses the earlier coefficient's old
+            // mean and this coefficient's updated mean.
+            for &previous in &deltas[i.saturating_sub(NEIGHBORS)..i] {
+                self.cross[pair] += weight * previous * (value - self.mean[i]);
+                pair += 1;
+            }
         }
+    }
+
+    pub(crate) fn correlations(&self) -> Option<MfccCorrelations> {
+        if !self.multiple {
+            return None;
+        }
+        // The common weight cancels in the correlation. Adding it to
+        // each unnormalized variance keeps the result invariant to gain.
+        let scale = self.m2.map(|v| (v.max(0.0) + self.weight).sqrt());
+        let mut values = [0; PAIRS];
+        let mut pair = 0;
+        for (i, &current) in scale.iter().enumerate() {
+            for &previous in &scale[i.saturating_sub(NEIGHBORS)..i] {
+                let r = self.cross[pair] / (previous * current);
+                values[pair] = (127.0 * r.clamp(-1.0, 1.0)).round() as i8;
+                pair += 1;
+            }
+        }
+        Some(MfccCorrelations(values))
     }
 
     pub(crate) fn finish(self) -> Option<Mfcc> {
@@ -175,12 +248,72 @@ mod tests {
     use super::*;
 
     #[test]
+    fn streaming_correlations_match_centering_all_windows_after_the_fact() {
+        let mut state = Cepstrum::new(44_100).unwrap();
+        let windows = [(12, 1.0), (130, 3.0), (28, 2.0), (200, 1.5)].map(|(bin, weight)| {
+            let mut power = [0.0; FFT_SIZE / 2 + 1];
+            power[bin] = 1.0;
+            let mut single = Cepstrum::new(44_100).unwrap();
+            single.push(&power, weight);
+            state.push(&power, weight);
+            (single.mean, weight)
+        });
+        let total: f64 = windows.iter().map(|(_, w)| w).sum();
+        let average = |i: usize| windows.iter().map(|(v, w)| v[i] * w).sum::<f64>() / total;
+        let covariance = |i: usize, j: usize| {
+            let (a, b) = (average(i), average(j));
+            windows
+                .iter()
+                .map(|(v, w)| w * (v[i] - a) * (v[j] - b))
+                .sum::<f64>()
+                / total
+        };
+        let actual = state.correlations().unwrap();
+        let mut packed = actual.values().iter();
+        for i in 1..MFCC_COUNT {
+            for j in 0..i {
+                if i - j <= 3 {
+                    let scale = ((covariance(i, i) + 1.0) * (covariance(j, j) + 1.0)).sqrt();
+                    let expected = 127.0 * covariance(i, j) / scale;
+                    assert!((expected - f64::from(*packed.next().unwrap())).abs() <= 0.5);
+                }
+            }
+        }
+        assert_eq!(packed.next(), None);
+        assert_eq!(actual.values().len(), 51);
+        assert_eq!(actual.similarity(&actual), 1.0);
+    }
+
+    #[test]
+    fn one_outlying_order_cannot_dominate_the_long_envelope() {
+        let zero = [0.0; MFCC_COUNT];
+        let a = Mfcc::from_stats(zero, zero).unwrap();
+        let mut outlier = zero;
+        outlier[0] = f32::MAX;
+        let b = Mfcc::from_stats(outlier, outlier).unwrap();
+        let c = Mfcc::from_stats([f32::MIN; MFCC_COUNT], zero).unwrap();
+        assert_eq!(b.envelope_similarity(&b), 1.0);
+        assert_eq!(a.envelope_similarity(&b), b.envelope_similarity(&a));
+        assert!(a.envelope_similarity(&b) > 0.7);
+        assert!(a.envelope_similarity(&c) < 0.2);
+        assert!(a.envelope_similarity(&c).is_finite());
+    }
+
+    #[test]
     fn flat_power_has_zero_non_constant_coefficients_at_common_rates() {
         for rate in [22_050, 32_000, 44_100, 48_000, 96_000, 192_000] {
             let mut state = Cepstrum::new(rate).unwrap();
             let power = [1.0; FFT_SIZE / 2 + 1];
             state.push(&power, 1.0);
             state.push(&[16.0; FFT_SIZE / 2 + 1], 2.0);
+            assert!(
+                state
+                    .correlations()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .all(|&x| x == 0)
+            );
             let stats = state.finish().unwrap();
             assert!(
                 stats
@@ -239,6 +372,7 @@ mod tests {
         let mut state = Cepstrum::new(48_000).unwrap();
         state.push(&[1.0; FFT_SIZE / 2 + 1], 1.0);
         state.push(&[0.0; FFT_SIZE / 2 + 1], 0.0);
+        assert!(state.correlations().is_none());
         assert!(state.finish().is_none());
     }
 }

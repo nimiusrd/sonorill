@@ -474,6 +474,11 @@ fn texture_retains_only_finite_bounded_values_at_extreme_rates_and_levels() {
             assert!(c.std_dev().iter().all(|x| x.is_finite() && *x >= 0.0));
             assert_eq!(c.similarity(&c), 1.0);
         }
+        assert_eq!(t.mfcc.is_some(), t.mfcc_correlations.is_some());
+        if let Some(c) = t.mfcc_correlations {
+            assert!(c.values().iter().all(|&x| x != i8::MIN));
+            assert_eq!(c.similarity(&c), 1.0);
+        }
         if let Some(p) = t.pitch_contour {
             assert_eq!(p.similarity(&p), 1.0);
         }

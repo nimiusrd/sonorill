@@ -2,7 +2,7 @@
 
 use crate::cepstrum::Cepstrum;
 use crate::contour::PitchHistory;
-use crate::{FFT_SIZE, Mfcc, PitchContour};
+use crate::{FFT_SIZE, Mfcc, MfccCorrelations, PitchContour};
 
 pub(crate) const BANDS: usize = 24;
 pub(crate) const BINS: usize = 12;
@@ -26,6 +26,9 @@ pub struct Texture {
     /// Requires two windows with in-band energy, a rate of at least 22,050 Hz
     /// and sufficient frequency resolution for all 64 filters.
     pub mfcc: Option<Mfcc>,
+    /// Motion shared by nearby cepstral coefficients. Derived from the
+    /// same windows as [Self::mfcc], unavailable from means and spreads alone.
+    pub mfcc_correlations: Option<MfccCorrelations>,
     /// Changes in pitch-class balance across the recording. None with
     /// fewer than 16 pitch windows or negligible variation.
     pub pitch_contour: Option<PitchContour>,
@@ -115,6 +118,7 @@ impl SpectralChange {
         texture.spectral_edges = self.edges();
         texture.spectral_change = self.finish();
         texture.pitch_contour = self.pitch.finish();
+        texture.mfcc_correlations = self.cepstrum.as_ref().and_then(Cepstrum::correlations);
         texture.mfcc = self.cepstrum.and_then(Cepstrum::finish);
     }
 }
