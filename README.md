@@ -240,6 +240,17 @@ sine wave can have strong chroma and no key. The score is a heuristic.
 Relative keys can be hard to distinguish, and a single estimate cannot
 describe key changes.
 
+The key path favors clear chords over quiet tails. It compresses the
+accumulated root evidence so a persistent bass or lead is less likely to
+dominate. This leaves the reported chroma and search features unchanged.
+
+For an existing histogram, `Tonality::from_chroma(bins)` normalizes twelve
+nonnegative finite values in C-to-B order. It returns `None` for invalid
+input. Silence and ambiguous distributions give a valid result with no key.
+Without the simultaneous notes in each window, the matcher gives more
+weight to the tonic as pitch classes become more evenly represented.
+Reanalyzing `report.tonality.chroma` can give a different key from PCM.
+
 ## Development
 
 ```sh
@@ -251,6 +262,10 @@ cargo tree --frozen -e all
 
 The dependency tree should contain only Sonorill. The test suite generates its
 own signals and WAV fixtures. Cargo forbids unsafe code in all targets.
+
+See [key stability and alternate versions](evaluation/key-stability.md)
+for vocal and instrumental pairs, arrangements, excerpt consistency, and a
+local evaluation recipe with a private TSV file.
 
 For results on real recordings and instructions for comparing releases, see
 [Evaluation on GuitarSet and local WAVs](evaluation/README.md). The optional
