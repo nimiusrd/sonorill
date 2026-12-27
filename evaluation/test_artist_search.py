@@ -11,7 +11,7 @@ from unittest.mock import patch
 import wave
 
 from album_splits import AlbumSplits
-from artist_search import Track, compare, evaluate, measure, score, trials
+from artist_search import Track, Trial, compare, evaluate, measure, score, shared_neighbors, trials
 
 
 def tracks():
@@ -25,6 +25,33 @@ def orders(plan, first=True):
 
 
 class ArtistSearchTest(unittest.TestCase):
+    def test_shared_neighbors_use_only_the_query_pool_and_keep_the_tail(self):
+        # Same ranks as the Rust energy-only example, with two excluded
+        # tracks that would otherwise occupy the top two positions.
+        energy = [64, 63, 66, 67, 68, 69, 70, 59, 58, 57, 64, 64]
+        ranking = [sorted((j for j in range(len(energy)) if j != i),
+                          key=lambda j: abs(energy[j] - level))
+                   for i, level in enumerate(energy)]
+        plan = trials(tracks())
+        plan[0] = Trial(plan[0].query, set(range(1, 10)), {2})
+        self.assertEqual(next(shared_neighbors(plan, ranking)), [2, 1, 3, 4, 5, 6, 7, 8, 9])
+        baseline = {"default": ranking}
+        result = score(plan, {"discovery": ranking}, baseline, artists={"artist0"}, neighbors=True)
+        self.assertEqual(result["profiles"]["discovery_neighbors"]["queries"]["top1"], 1)
+        for name in ("neighbors_vs_default", "neighbors_vs_discovery"):
+            self.assertEqual(result["changes"][name]["top1"]["difference"], 1)
+        with self.assertRaises(ValueError):
+            score(plan, baseline, neighbors=True)
+        ranking[0] = ranking[0][:3]
+        self.assertEqual(next(shared_neighbors(plan, ranking)), [1])
+
+        rng = Random(19)
+        plan = [Trial(None, set(range(75)) - {i}, set()) for i in range(75)]
+        ranks = [rng.sample(sorted(t.pool), 74) for t in plan]
+        for direct, reranked in zip(ranks, shared_neighbors(plan, ranks), strict=True):
+            self.assertCountEqual(direct[:48], reranked[:48])
+            self.assertEqual(direct[48:], reranked[48:])
+
     def test_album_split_expectation_matches_exhaustive_search(self):
         # One double and two single albums for the first label.
         # The second label has three hits per gallery.

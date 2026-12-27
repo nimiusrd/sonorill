@@ -14,7 +14,7 @@ const USAGE: &str =
     "Usage: sonorill [--waveform] <FILE.wav | - | --demo | --demo-beats | --demo-key>
        sonorill --loop-key <FILE.wav | ->
        sonorill --check-key SECONDS FILE.wav
-       sonorill --similar [--diverse] [--limit N] [--work-map FILE] [--profile NAME | --weights LIST] QUERY.wav FILE_OR_DIR...
+       sonorill --similar [--diverse | --neighbors] [--limit N] [--work-map FILE] [--profile NAME | --weights LIST] QUERY.wav FILE_OR_DIR...
        sonorill --demo-similar
 Analyze a WAV file or standard input (-) and write JSON to standard output.
 
@@ -22,6 +22,7 @@ Analyze a WAV file or standard input (-) and write JSON to standard output.
   --check-key  Compare two disjoint estimates, each using SECONDS across four slices
   --similar    Rank WAV files, searching directories recursively
   --diverse    Keep the closest match first, then favor less redundant tracks
+  --neighbors  Rerank up to 48 matches by shared neighbors, keeping pair scores
   --work-map FILE  Exclude the query work and keep one hit per other work (TSV with work and wav)
   --limit N    Return at most N matches (default 10)
   --profile    Choose balanced (default), arrangement, performance, sound, discovery, style or segment

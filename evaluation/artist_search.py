@@ -61,6 +61,30 @@ def measure(plan, ranking, splits=None):
     return rows
 
 
+def shared_neighbors(plan, ranking):
+    """Replay find_neighbors from validated pair rankings, after filtering each pool."""
+    positions = [{j: rank for rank, j in enumerate(row)} for row in ranking]
+    for trial, order in zip(plan, ranking, strict=True):
+        candidates = [j for j in order if j in trial.pool]
+        window = candidates[:48]
+        if len(window) <= 5:
+            yield candidates
+            continue
+
+        def priority(index):
+            j = window[index]
+            # The candidate cannot vote for itself. Use the next match to
+            # complete the query's four peers when j is in the leading four.
+            front = [k for k in window[:5] if k != j][:4]
+            ranks = positions[j]
+            peers = sorted((k for k in window if k in ranks), key=ranks.__getitem__)[:4]
+            shared = len(set(front).intersection(peers))
+            return (index + 2) * 3 ** (4 - shared)
+
+        indices = sorted(range(len(window)), key=priority)
+        yield [window[i] for i in indices] + candidates[48:]
+
+
 def groups(plan, field):
     result = defaultdict(list)
     for i, t in enumerate(plan):
@@ -128,7 +152,7 @@ def query_indices(plan, artists):
     return [i for i, t in enumerate(plan) if t.query.artist in artists]
 
 
-def score(plan, current, previous=None, *, draws=0, splits=None, artists=None):
+def score(plan, current, previous=None, *, draws=0, splits=None, artists=None, neighbors=False):
     # The ranks and split model still refer to every input track. Select
     # queries only when aggregating so distractors never disappear.
     indices = query_indices(plan, artists)
@@ -149,6 +173,11 @@ def score(plan, current, previous=None, *, draws=0, splits=None, artists=None):
         return result
 
     current_rows = measure_all(current)
+    if neighbors:
+        if splits is not None or "discovery" not in current:
+            raise ValueError("shared neighbors require discovery rankings and a fixed pool")
+        reranked = measure(plan, shared_neighbors(plan, current["discovery"]))
+        current_rows["discovery_neighbors"] = [reranked[i] for i in indices]
     random_rows = [chance(len(t.pool), len(t.relevant)) for t in queries]
     result = {
         "query_count": len(queries),
@@ -170,13 +199,18 @@ def score(plan, current, previous=None, *, draws=0, splits=None, artists=None):
             p if p == old else f"{p}_vs_{old}": compare(queries, prior[old], current_rows[p], draws)
             for p, old in pairs
         }
+        if neighbors:
+            for name, rows in (("discovery", current_rows), ("default", prior)):
+                if name in rows:
+                    result["changes"][f"neighbors_vs_{name}"] = compare(
+                        queries, rows[name], current_rows["discovery_neighbors"], draws)
     elif draws:
         raise ValueError("bootstrap requires a baseline")
     return result
 
 
 def evaluate(source, executable=None, baseline=None, *, draws=0, balanced_splits=False,
-             artists=None, fixed_catalog=False):
+             artists=None, fixed_catalog=False, neighbors=False):
     if draws < 0 or draws == 1 or (draws and baseline is None):
         raise ValueError("use zero draws or at least two with a baseline")
     if fixed_catalog and not artists:
@@ -200,19 +234,24 @@ def evaluate(source, executable=None, baseline=None, *, draws=0, balanced_splits
 
     previous = rankings(baseline) if baseline else None
     current = rankings(executable)
+    def fixed_scores(plan):
+        return score(plan, current, previous, draws=draws, artists=artists, neighbors=neighbors)
+
     results = {
         "artists": len(entries),
         "albums": len({e.album for e in entries}),
         "labels": len({e.label for e in entries}),
         "bootstrap_draws": draws,
-        "opposite": score(opposite, current, previous, draws=draws, artists=artists),
-        "combined": score(combined, current, previous, draws=draws, artists=artists),
+        "opposite": fixed_scores(opposite),
+        "combined": fixed_scores(combined),
     }
     if splits is not None:
+        # Changing the pool changes each candidate's neighbors, so the
+        # fixed-ranking expectation applies only to the direct profiles.
         results["balanced_splits"] = score(opposite, current, previous, draws=draws,
                                            splits=splits, artists=artists)
     if catalog is not None:
-        results["catalog"] = score(catalog, current, previous, draws=draws, artists=artists)
+        results["catalog"] = fixed_scores(catalog)
     return results
 
 
@@ -228,6 +267,8 @@ if __name__ == "__main__":
                         help="UTF-8 file with one query artist per line, keeping all candidates")
     parser.add_argument("--fixed-catalog", action="store_true",
                         help="also exclude all query artists from the combined candidate pool")
+    parser.add_argument("--neighbors", action="store_true",
+                        help="also rerank discovery by shared neighbors in fixed pools")
     args = parser.parse_args()
     artists = None
     if args.query_artists:
@@ -235,5 +276,6 @@ if __name__ == "__main__":
         artists = {line.strip() for line in lines}
     print(json.dumps(evaluate(args.source, args.executable, args.baseline,
                               draws=args.bootstrap, balanced_splits=args.balanced_splits,
-                              artists=artists, fixed_catalog=args.fixed_catalog),
+                              artists=artists, fixed_catalog=args.fixed_catalog,
+                              neighbors=args.neighbors),
                      indent=2, allow_nan=False))

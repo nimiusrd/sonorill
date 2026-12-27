@@ -748,6 +748,82 @@ fn a_short_query_prefers_matching_contrast_and_complexity_to_positional_order() 
 }
 
 #[test]
+fn shared_neighbors_can_change_the_best_hit_without_changing_pair_scores() {
+    use sonorill::{find_neighbors, find_neighbors_by_work};
+    let mut report = analyze(&tone(440.0));
+    let mut tracks: BTreeMap<_, _> = [64, 63, 66, 67, 68, 69, 70, 59, 58, 57]
+        .into_iter()
+        .enumerate()
+        .map(|(id, level)| {
+            report.metrics.energy = f64::from(level) / 128.0;
+            (id, report.features().unwrap())
+        })
+        .collect();
+    let weights = SimilarityWeights {
+        energy: 1,
+        ..SimilarityWeights::ZERO
+    };
+    let direct = find_similar(&tracks, &0, usize::MAX, weights);
+    let ranked = find_neighbors(&tracks, &0, usize::MAX, weights);
+    assert_eq!(*direct[0].id, 1);
+    // Track 1 shares three of its closest peers with the query, track 2
+    // shares all four. The query and the candidate cannot vote for themselves.
+    assert_eq!(
+        ranked.iter().map(|m| *m.id).collect::<Vec<_>>(),
+        [2, 1, 3, 4, 5, 6, 7, 8, 9]
+    );
+    assert!(ranked.iter().all(|hit| direct.contains(hit)));
+    for n in 0..=ranked.len() {
+        assert_eq!(find_neighbors(&tracks, &0, n, weights), ranked[..n]);
+    }
+    assert!(find_neighbors(&tracks, &99, 4, weights).is_empty());
+    assert!(find_neighbors(&tracks, &0, 4, SimilarityWeights::ZERO).is_empty());
+
+    // Copies and alternate recordings must be removed before looking for
+    // peers. Repeated votes would change the top of the ranking.
+    let mut expanded = tracks.clone();
+    expanded.insert(10, tracks[&0]);
+    expanded.insert(11, tracks[&1]);
+    expanded.insert(21, tracks[&9]);
+    let grouped = find_neighbors_by_work(&expanded, &0, 9, weights, |id| id % 10);
+    assert_eq!(grouped, ranked);
+    tracks.retain(|&id, _| id <= 5);
+    assert_eq!(
+        find_neighbors(&tracks, &0, 5, weights),
+        find_similar(&tracks, &0, 5, weights)
+    );
+}
+
+#[test]
+fn neighborhood_ranking_has_a_fixed_window_and_stable_ties() {
+    use sonorill::find_neighbors;
+    let mut report = analyze(&tone(440.0));
+    let weights = SimilarityWeights {
+        energy: 1,
+        ..SimilarityWeights::ZERO
+    };
+    let mut tracks = BTreeMap::from_iter((0..70).map(|id| (id, report.features().unwrap())));
+    assert_eq!(
+        find_neighbors(&tracks, &35, 80, weights),
+        find_similar(&tracks, &35, 80, weights)
+    );
+    for (&id, features) in &mut tracks {
+        report.metrics.energy = f64::from((id * 31) % 73) / 128.0;
+        *features = report.features().unwrap();
+    }
+    let direct = find_similar(&tracks, &0, 80, weights);
+    let ranked = find_neighbors(&tracks, &0, 80, weights);
+    assert_eq!(direct[48..], ranked[48..]);
+    let short: BTreeMap<_, _> = direct[..48]
+        .iter()
+        .map(|hit| (*hit.id, tracks[hit.id]))
+        .chain([(0, tracks[&0])])
+        .collect();
+    assert_eq!(ranked[..48], find_neighbors(&short, &0, 48, weights));
+    assert_eq!(ranked[..3], find_neighbors(&tracks, &0, 3, weights));
+}
+
+#[test]
 fn a_varied_shortlist_keeps_the_closest_hit_and_the_original_scores() {
     use sonorill::{find_diverse, find_diverse_by_work};
     let mut report = analyze(&tone(440.0));

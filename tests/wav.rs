@@ -269,6 +269,9 @@ fn cli_search_recurses_deduplicates_and_skips_unusable_candidates() {
     let diverse = search(&["--diverse"], &query);
     assert!(diverse.status.success());
     assert_eq!(diverse.stdout, result.stdout);
+    let neighbors = search(&["--neighbors"], &query);
+    assert!(neighbors.status.success());
+    assert_eq!(neighbors.stdout, result.stdout);
     let profiles = [
         "balanced",
         "arrangement",
@@ -353,11 +356,11 @@ fn cli_work_map_excludes_the_query_work_and_keeps_one_hit_per_other_work() {
     for name in ["a.wav", "b.wav", "c.wav", "別の曲.wav"] {
         fs::write(album.join(name), &audio).unwrap();
     }
-    let search = |rows: &str, diverse: bool| {
+    let search = |rows: &str, option: Option<&str>| {
         fs::write(&manifest, rows).unwrap();
         Command::new(env!("CARGO_BIN_EXE_sonorill"))
             .arg("--similar")
-            .args(diverse.then_some("--diverse"))
+            .args(option)
             .args(["--profile", "sound", "--limit", "2", "--work-map"])
             .arg(&manifest)
             .arg(&query)
@@ -369,10 +372,13 @@ fn cli_work_map_excludes_the_query_work_and_keeps_one_hit_per_other_work() {
         "\u{feff}work\twav\r\nA\tquery.wav\r\nA\talbum/a.wav\r\n",
         "曲 B\talbum/c.wav\r\n曲 B\talbum/b.wav\r\nC\toutside.wav\r\n",
     );
-    let result = search(rows, false);
-    let diverse = search(rows, true);
+    let result = search(rows, None);
+    let diverse = search(rows, Some("--diverse"));
     assert!(diverse.status.success());
     assert_eq!(diverse.stdout, result.stdout);
+    let neighbors = search(rows, Some("--neighbors"));
+    assert!(neighbors.status.success());
+    assert_eq!(neighbors.stdout, result.stdout);
     let invalid = [
         "id\twav\n",
         "work\twav\n\tquery.wav",
@@ -381,7 +387,7 @@ fn cli_work_map_excludes_the_query_work_and_keeps_one_hit_per_other_work() {
         "work\twav\nA\tmissing.wav",
         "work\twav\nA\talbum",
     ]
-    .map(|rows| search(rows, false));
+    .map(|rows| search(rows, None));
     fs::remove_dir_all(&root).unwrap();
 
     assert!(result.status.success(), "{:?}", result.stderr);
@@ -422,6 +428,9 @@ fn cli_rejects_conflicting_or_repeated_search_options() {
         ["--profile", "balanced", "--profile", "performance"],
         ["--work-map", "a.tsv", "--work-map", "b.tsv"],
         ["--diverse", "--limit", "2", "--diverse"],
+        ["--neighbors", "--limit", "2", "--neighbors"],
+        ["--neighbors", "--limit", "2", "--diverse"],
+        ["--diverse", "--limit", "2", "--neighbors"],
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_sonorill"))
             .arg("--similar")

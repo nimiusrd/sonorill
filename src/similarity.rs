@@ -552,6 +552,7 @@ pub struct Match<'a, K> {
 /// An unknown query or a query with no comparable candidates returns an empty list.
 /// To exclude alternate recordings of the same work, use [find_similar_by_work].
 /// To discourage redundant results after the first hit, use [find_diverse].
+/// To favor tracks with other close matches in common, use [find_neighbors].
 ///
 /// ```
 /// use sonorill::{Analyzer, find_similar, SimilarityWeights};
@@ -666,6 +667,81 @@ fn work_matches<'a, K: Ord, W: Ord>(
         }
     }
     best.into_values().collect()
+}
+
+/// Favor candidates that share close neighbors with the query.
+///
+/// Take the first 48 results of [find_similar]. For each candidate, compare
+/// its four closest peers in this set with the query's four closest peers,
+/// excluding the candidate itself from both lists. For each shared peer,
+/// divide the candidate's one-based rank plus one by three. Sort by that
+/// value, retaining the original order on ties. Unavailable comparisons
+/// cannot supply a peer. Results beyond the first 48 keep their order.
+///
+/// Even the first hit can change. Scores still describe the original pair
+/// and need not decrease. Apply any catalog filters before searching.
+/// Changing only `limit` takes a prefix of the same ranking. At most 48 × 47
+/// additional comparisons are needed, regardless of the catalog size.
+pub fn find_neighbors<'a, K: Ord>(
+    tracks: &'a BTreeMap<K, TrackFeatures>,
+    query: &K,
+    limit: usize,
+    weights: SimilarityWeights,
+) -> Vec<Match<'a, K>> {
+    let hits = track_matches(tracks, query, limit, weights);
+    neighborhood_matches(tracks, hits, limit, weights)
+}
+
+/// As in [find_neighbors], first excluding the query work and taking only
+/// each work's closest recording, as in [find_similar_by_work].
+pub fn find_neighbors_by_work<'a, K: Ord, W: Ord>(
+    tracks: &'a BTreeMap<K, TrackFeatures>,
+    query: &K,
+    limit: usize,
+    weights: SimilarityWeights,
+    work_id: impl Fn(&'a K) -> W,
+) -> Vec<Match<'a, K>> {
+    let hits = work_matches(tracks, query, limit, weights, work_id);
+    neighborhood_matches(tracks, hits, limit, weights)
+}
+
+fn neighborhood_matches<'a, K: Ord>(
+    tracks: &'a BTreeMap<K, TrackFeatures>,
+    hits: Vec<Match<'a, K>>,
+    limit: usize,
+    weights: SimilarityWeights,
+) -> Vec<Match<'a, K>> {
+    const WINDOW: usize = 48;
+    const PEERS: usize = 4;
+    let mut hits = best_matches(hits, limit.max(WINDOW));
+    let count = hits.len().min(WINDOW);
+    if count > PEERS + 1 {
+        let window: Vec<_> = hits[..count]
+            .iter()
+            .map(|h| (h.id, &tracks[h.id]))
+            .collect();
+        let mut priority = BTreeMap::new();
+        for (index, &(id, seed)) in window.iter().enumerate() {
+            let peers = window.iter().filter(|&&(other, _)| other != id);
+            let candidates = peers.clone().filter_map(|&(other, track)| {
+                Some(Match {
+                    id: other,
+                    similarity: seed.similarity(track, weights)?,
+                })
+            });
+            let closest = best_matches(candidates.collect(), PEERS);
+            let shared = peers
+                .take(PEERS)
+                .filter(|&&(other, _)| closest.iter().any(|m| m.id == other))
+                .count();
+            // Multiply by the common denominator to compare exact integer
+            // priorities. Stable sorting preserves the direct order on ties.
+            priority.insert(id, (index + 2) * 3_usize.pow((PEERS - shared) as u32));
+        }
+        hits[..count].sort_by_key(|hit| priority[hit.id]);
+    }
+    hits.truncate(limit);
+    hits
 }
 
 /// Prefer a varied shortlist while keeping the first hit from [find_similar].
