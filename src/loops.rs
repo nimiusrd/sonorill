@@ -60,6 +60,14 @@ impl Tonality {
     /// The same sample rate, channel and PCM validation rules apply.
     /// See [crate::loop_wav_key] for WAV input.
     ///
+    /// # Errors
+    ///
+    /// Returns [Error::InvalidFormat] for an invalid rate or channel count,
+    /// [Error::EmptyInput] for an empty slice, [Error::PartialFrame] for an
+    /// incomplete last frame or [Error::NonFiniteSample] for NaN or infinity.
+    ///
+    /// # Example
+    ///
     /// ```
     /// let mut pcm = [0.0, 0.25, -0.5, 0.0, 0.25, -0.25];
     /// let first = sonorill::Tonality::from_loop(44_100, 2, &pcm)?;

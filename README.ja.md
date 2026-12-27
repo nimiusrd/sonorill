@@ -4,6 +4,10 @@
 
 楽曲の特徴を解析し、手元の音源から似た曲を探せる Rust ライブラリと CLI です。テンポ、拍の位置、クロマ特徴量、キー、音量、無音区間、波形、周波数分布を調べます。ビルドとテストを含めて、Rust 標準ライブラリだけで動作します。
 
+**v0.1.0 は Rust 1.87 以上に対応します。** ソースからビルドするか、[Git タグまたはローカルパスでアプリに組み込めます](#rust-アプリに組み込む)。プレイヤーで性能を検証するまで crates.io への公開を無効にしています。
+
+キーや BPM は推定できない場合があります。[実音源での検証](evaluation/tonic-artists.ja.md)で主音と長短が両方とも正しかったのは、未判定を含めてギター録音 360 件中 259 件、ループ 822 件中 410 件でした。検索スコアは音の特徴の近さを示します。聴き手の好みは予測しません。
+
 ## 音源なしで試す
 
 Rust を導入した環境で、このリポジトリのルートから実行します。
@@ -46,7 +50,49 @@ target/release/sonorill - < track.wav
 
 解析結果は標準出力に JSON で出力します。失敗時は標準エラーに理由を表示し、終了コードは 0 以外になります。入力ファイルは変更しません。
 
-リトルエンディアンの RIFF/WAVE で、8・16・24・32 bit 整数 PCM と 32 bit 浮動小数点 PCM に対応します。拡張形式も読み取れます。`fmt ` の後にある最初の `data` チャンクが対象です。MP3 や FLAC などは、呼び出し側でデコードした PCM を [Rust API](README.md#use-the-library) に渡します。
+リトルエンディアンの RIFF/WAVE で、8・16・24・32 bit 整数 PCM と 32 bit 浮動小数点 PCM に対応します。拡張形式も読み取れます。`fmt ` の後にある最初の `data` チャンクが対象です。MP3 や FLAC などは、呼び出し側でデコードした PCM を [Rust API](#rust-アプリに組み込む) に渡します。
+
+## Rust アプリに組み込む
+
+GitHub から取得する場合は、アプリの `Cargo.toml` でバージョンをタグで指定します。
+
+```toml
+[dependencies]
+sonorill = { git = "https://github.com/nimiusrd/sonorill.git", tag = "v0.1.0" }
+```
+
+アプリと Sonorill のディレクトリを同じ階層に置き、アプリの `Cargo.toml` に次の指定を追加します。
+
+```toml
+[dependencies]
+sonorill = { path = "../sonorill" }
+```
+
+曲ごとに `Analyzer` を 1 つ作り、元のサンプルレートとチャンネル数（1〜32）を指定します。各チャンネルのサンプルを交互に並べた `f32` を曲の先頭から順番に渡します。フルスケールは 1.0 で、±1.0 を超える値も保持します。
+
+```rust
+use sonorill::Analyzer;
+
+fn main() -> Result<(), sonorill::Error> {
+    let mut analyzer = Analyzer::new(48_000, 2)?;
+    analyzer.process(&[0.25, -0.25, 0.5])?;
+    analyzer.process(&[-0.5])?;
+    let report = analyzer.finish()?;
+    assert_eq!(report.frames, 2);
+    assert_eq!(report.peak, 0.5);
+    Ok(())
+}
+```
+
+フレームの途中で入力を分けても、次の呼び出しで続きから処理します。NaN や無限大を含む入力は、その呼び出しの分をすべて拒否します。WAV の場合は `sonorill::analyze_wav(reader)` でも同じ型の結果が得られます。
+
+解析中にメモリ確保や周波数変換が発生するため、再生コールバックの外で実行してください。立ち上がり、無音区間、音量推移の記録には曲の長さに応じてメモリを使います。シークやリピートの影響を避けるには各フレームを一度ずつ渡します。
+
+[曲の一覧を作る例](examples/catalog.rs)では、`report.features()` の結果をメモリ上に保持し、同じ一覧から 2 通りの重みで検索します。ピークが −60 dBFS 以下なら `None` が返ります。特徴量のディスク保存用フォーマットは未定です。
+
+```sh
+cargo run --release --frozen --example catalog -- query.wav a.wav b.wav
+```
 
 ## 似た曲を探す
 
@@ -254,6 +300,31 @@ target/release/sonorill --check-key 20 track.wav
 引数の秒数は 1 回の推定に使う合計時間です。上記では重ならない 5 秒の区間を 8 か所から取り、1・4・6・7 番目と 2・3・5・8 番目の各 4 区間で 2 回推定します。40 秒以上のシーク可能な WAV が必要です。JSON の `estimates` に 2 件のキーと信頼度が入り、一致すれば `key` にそのキーが入ります。不一致や未判定では `null` です。転調や似た調の取り違えがあるため、一致しても正解とは限りません。[実録音での結果](evaluation/key-stability.ja.md#区間を分けてキーを照合する)も参照してください。
 
 Rust では `sonorill::check_wav_key(reader, 20)?.key()` で照合します。デコード済み PCM には `KeyCheck::ranges(全フレーム数, 1回分のフレーム数)` を使えます。各組を別々の `Analyzer` に時系列順で渡してください。区間のつなぎ目があるため、この入力から得た拍や時刻は元の曲には使えません。
+
+## 開発とテスト
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --frozen --all-targets --all-features -- -D warnings
+cargo test --frozen
+cargo test --release --frozen
+cargo doc --frozen --no-deps --lib
+cargo tree --frozen -e all
+```
+
+依存ツリーに表示されるのは Sonorill だけです。テスト用の信号と WAV は実行時に生成します。すべてのターゲットで `unsafe` を禁止しています。
+
+任意の評価スクリプトは Python 3.12 以上の標準ライブラリで動きます。テストは `python3 -B -m unittest discover -s evaluation` で実行できます。個人の音源や対応表は Git の管理対象から除外した `evaluation/local/` に置けます。
+
+### 処理時間を測る
+
+```sh
+cargo run --release --frozen --example throughput
+```
+
+[計測用の例](examples/throughput.rs)では、各条件で 1 回の予備実行後、180 秒分のステレオ PCM を 5 回解析して中央値を表示します。1 秒分のフィルター処理したノイズと短い強音を繰り返し、最大 1,024 フレームずつ渡します。計測範囲は `Analyzer` の生成から解析、終了処理、特徴量の取り出しまでです。
+
+検索は 16 種類の合成信号の特徴量を繰り返し使って 1,000 件と 10,000 件の一覧を作り、`DISCOVERY` で上位 5 件を取得する時間を 11 回測って中央値を表示します。特徴量のサイズには曲 ID やマップの管理領域を含みません。デコード、ファイル入出力、メモリ使用量、再生中の負荷はアプリ側で別途確認してください。
 
 ## 実録音での検証
 

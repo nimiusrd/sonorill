@@ -5,7 +5,16 @@ edition = "2024"
 rust-version = "1.87"
 description = "Streaming audio analysis in safe Rust with zero dependencies"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/nimiusrd/sonorill"
 readme = "README.md"
+# Evaluate the library in a player before enabling registry publication.
+publish = false
+include = [
+    "/Cargo.toml", "/Cargo.lock", "/LICENSE-MIT", "/LICENSE-APACHE",
+    "/README.md", "/README.ja.md",
+    "/src/**/*.rs", "/tests/*.rs", "/examples/*.rs",
+    "/evaluation/*.md", "/evaluation/*.py",
+]
 categories = ["multimedia::audio", "command-line-utilities"]
 keywords = ["audio", "analysis", "spectrum", "waveform", "wav"]
 

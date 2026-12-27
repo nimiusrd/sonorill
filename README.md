@@ -7,6 +7,15 @@ estimates tempo and key, locates beats, measures levels, finds quiet passages
 and summarizes waveform, spectrum and chroma. The Rust library and CLI
 use only the standard library. The build and tests have no third-party dependencies.
 
+**v0.1.0 requires Rust 1.87 or later.** Build from source or
+[use the library from Git or a local checkout](#use-the-library). Registry publication is disabled
+while we evaluate performance in a player.
+
+Key and tempo estimates can be absent. In the [recorded audio evaluation](evaluation/tonic-artists.md),
+the tonic and mode were both correct for 259 of 360 guitar recordings and
+410 of 822 loops, counting unknown keys as misses. Search scores describe
+audio similarity. They do not predict a listener's preferences.
+
 ## Try it
 
 With a Rust toolchain installed, run the built-in example from this checkout.
@@ -249,6 +258,13 @@ search excludes only the query ID.
 
 ## Use the library
 
+To use the published source, pin the Git tag in your application's `Cargo.toml`.
+
+```toml
+[dependencies]
+sonorill = { git = "https://github.com/nimiusrd/sonorill.git", tag = "v0.1.0" }
+```
+
 For a local checkout next to your application, add this to the application's Cargo manifest.
 
 ```toml
@@ -257,7 +273,8 @@ sonorill = { path = "../sonorill" }
 ```
 
 Pass decoded, interleaved `f32` samples to one analyzer per track. Full scale
-is 1.0. Values outside ±1.0 are retained. Chunks can end between channels.
+is 1.0. Values outside ±1.0 are retained. Use the original positive sample rate
+and 1–32 channels. Chunks can end between channels.
 
 ```rust
 use sonorill::Analyzer;
@@ -280,11 +297,23 @@ RIFF/WAVE file. It accepts unsigned 8-bit PCM, signed 16/24/32-bit PCM and
 32-bit IEEE float, including their extensible formats. Compressed audio and
 RF64 require a separate decoder that supplies PCM.
 
+In a player, run analysis on a worker. Processing can allocate and run
+transforms. Memory for onsets, silence ranges and level summaries grows with
+duration. Feed each frame once in source order. A seek or a repeated section
+changes the result. A chunk containing NaN or infinity is rejected in full.
+
 For repeated searches, store the fixed-size `TrackFeatures` returned by
 `report.features()` in a `BTreeMap` keyed by track ID. Call
 `find_similar(&tracks, &query_id, 5, SimilarityWeights::default())` to rank
 other tracks without decoding them again. Compare two summaries directly
-with `TrackFeatures::similarity`. See the [API example](src/similarity.rs).
+with `TrackFeatures::similarity`. Tracks at or below −60 dBFS peak return
+`None`. The features have no stable format for storage on disk.
+
+The [catalog example](examples/catalog.rs) reuses the same features for two searches.
+
+```sh
+cargo run --release --frozen --example catalog -- query.wav a.wav b.wav
+```
 
 ## Track metrics
 
@@ -500,13 +529,38 @@ beat timing and break the correspondence with original timestamps.
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --frozen --all-targets -- -D warnings
+cargo clippy --frozen --all-targets --all-features -- -D warnings
 cargo test --frozen
+cargo test --release --frozen
+cargo doc --frozen --no-deps --lib
 cargo tree --frozen -e all
 ```
 
 The dependency tree should contain only Sonorill. The test suite generates its
 own signals and WAV fixtures. Cargo forbids unsafe code in all targets.
+
+Run `python3 -B -m unittest discover -s evaluation` with Python 3.12 or later
+to test the optional evaluation scripts. Keep private recordings and manifests
+in the ignored `evaluation/local/` directory.
+
+### Measure processing time
+
+```sh
+cargo run --release --frozen --example throughput
+```
+
+The [timing example](examples/throughput.rs) warms up once per case. It reports
+the median time for five runs on 180 seconds of stereo PCM at each sample rate.
+The input repeats one second of filtered noise and bursts. Each block contains
+up to 1,024 frames. The measurement includes constructing the analyzer,
+processing, finishing and extracting features.
+
+The search measurement takes the median of 11 top-five `DISCOVERY` queries
+on 1,000 and 10,000 entries built from 16 synthetic summaries. The reported
+size of a single summary excludes map and ID overhead. Measure decoding, disk
+access, memory and playback under load separately in the host application.
+
+## Accuracy on recordings
 
 [Tonic stability and cross-artist search](evaluation/tonic-artists.md)
 separates accuracy from consistency across edits and measures same-genre

@@ -12,6 +12,9 @@ const STEPS_PER_BEAT: usize = 6;
 const INTERVAL_BINS: usize = 4 * STEPS_PER_BEAT;
 
 /// Fixed-size summary for repeated comparisons, obtained from [Report::features].
+///
+/// Keep these in memory to run multiple searches without decoding again.
+/// The representation is private and has no stable on-disk format.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TrackFeatures {
     duration: f64,
@@ -544,7 +547,10 @@ impl TrackFeatures {
 /// A search hit, borrowing its identifier from the collection.
 #[derive(Debug, PartialEq)]
 pub struct Match<'a, K> {
+    /// Candidate identifier in the collection supplied to the search.
     pub id: &'a K,
+    /// Direct comparison with the query. Reranking can change the position
+    /// of a hit without changing this score or its component values.
     pub similarity: Similarity,
 }
 

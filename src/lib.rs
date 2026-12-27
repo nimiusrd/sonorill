@@ -1,6 +1,8 @@
 //! Streaming audio analysis, track metrics and similarity search.
 //!
 //! Feed interleaved PCM to [Analyzer] or pass a WAV stream to [analyze_wav].
+//! Use one analyzer per recording, with chunks in playback order. No audio
+//! device, network connection or external decoder is needed for PCM input.
 //!
 //! ```
 //! use sonorill::Analyzer;
@@ -13,6 +15,22 @@
 //! assert_eq!(report.peak, 0.5);
 //! # Ok::<(), sonorill::Error>(())
 //! ```
+//!
+//! # Choosing an entry point
+//!
+//! - For a recording, [Analyzer::finish] returns a [Report]. Tempo and key
+//!   can be absent even for valid audio. Confidence scores are heuristic.
+//! - For a single repeating cycle, use [Tonality::from_loop] or [loop_wav_key].
+//! - For two disjoint estimates, use [KeyCheck::ranges] or [check_wav_key].
+//! - For a collection, keep [Report::features] in a [`BTreeMap`](std::collections::BTreeMap).
+//!   Start with [find_similar]. Use [find_similar_by_work] to group recordings,
+//!   [find_diverse] to reduce repetition or [find_neighbors] for shared neighbors.
+//!
+//! Analysis can allocate and perform FFTs during [Analyzer::process]. Use a
+//! worker thread when the playback callback has a deadline. Memory for detected
+//! events and level summaries grows with the recording.
+
+#![deny(missing_docs)]
 
 mod cepstrum;
 mod contour;
@@ -125,6 +143,10 @@ fn validate_format(sample_rate: u32, channels: u16) -> Result<(), Error> {
 
 impl Analyzer {
     /// Create an analyzer for a positive sample rate and 1 to 32 channels.
+    ///
+    /// # Errors
+    ///
+    /// Returns [Error::InvalidFormat] for a zero rate or unsupported channel count.
     pub fn new(sample_rate: u32, channels: u16) -> Result<Self, Error> {
         Self::with_frames(sample_rate, channels, None)
     }
@@ -150,7 +172,13 @@ impl Analyzer {
     }
 
     /// Append interleaved PCM, with 1.0 representing full scale. No clipping is applied.
-    /// Chunks can end mid-frame. Non-finite input rejects the entire chunk.
+    /// Chunks can end mid-frame. The next call resumes that frame. An empty
+    /// slice leaves the analyzer unchanged.
+    ///
+    /// # Errors
+    ///
+    /// A NaN or infinity returns [Error::NonFiniteSample] without consuming any
+    /// of the chunk. The caller can correct the chunk and resubmit it.
     pub fn process(&mut self, mut samples: &[f32]) -> Result<(), Error> {
         if !samples.iter().all(|s| s.is_finite()) {
             return Err(Error::NonFiniteSample);
@@ -210,7 +238,12 @@ impl Analyzer {
         }
     }
 
-    /// Flush the final window. Empty and incomplete streams return an error.
+    /// Flush the final window and consume this analyzer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [Error::PartialFrame] if any channels of the final frame are
+    /// missing or [Error::EmptyInput] if no samples were supplied.
     pub fn finish(mut self) -> Result<Report, Error> {
         if !self.partial.is_empty() {
             return Err(Error::PartialFrame);

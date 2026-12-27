@@ -1,2 +1,17 @@
 /target/
 .DS_Store
+__pycache__/
+*.py[cod]
+/.venv/
+
+# Local listening tests and private evaluation manifests.
+/evaluation/local/
+*.wav
+*.WAV
+*.flac
+*.mp3
+*.m4a
+*.aiff
+*.ogg
+*.tsv
+*.zip

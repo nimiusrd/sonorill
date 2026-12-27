@@ -6,6 +6,13 @@ use crate::{Analyzer, Error, KeyCheck, Report, Tonality, validate_format};
 /// The format chunk must precede the data. Supports 8/16/24/32-bit PCM
 /// and 32-bit IEEE float, including their WAVE_FORMAT_EXTENSIBLE variants.
 /// Reads sequentially, including from pipes. No seek or file-sized allocation.
+/// Stops at the end of the first data payload. Trailing chunks are not validated.
+///
+/// # Errors
+///
+/// Returns [Error::Io] for read failures, [Error::Wav] for unsupported or
+/// malformed headers, or the corresponding [Analyzer] error for invalid PCM,
+/// rate, channel count, empty data or incomplete frames.
 pub fn analyze_wav(mut reader: impl Read) -> Result<Report, Error> {
     let (fmt, size) = read_header(&mut reader)?;
     let width = u64::from(fmt.channels) * fmt.width as u64;
@@ -20,6 +27,11 @@ pub fn analyze_wav(mut reader: impl Read) -> Result<Report, Error> {
 /// This variant buffers a single cycle, up to 8,388,608 samples across all
 /// channels (32 MiB decoded). Use [Tonality::from_loop] for PCM already in
 /// memory, or [analyze_wav] for streaming analysis of arbitrary-length audio.
+///
+/// # Errors
+///
+/// Returns [Error::Wav] if the cycle exceeds the sample limit. Other errors
+/// follow [analyze_wav] and [Tonality::from_loop].
 pub fn loop_wav_key(mut reader: impl Read) -> Result<Tonality, Error> {
     let (fmt, size) = read_header(&mut reader)?;
     let samples = size as usize / fmt.width;
@@ -41,6 +53,14 @@ pub fn loop_wav_key(mut reader: impl Read) -> Result<Tonality, Error> {
 ///
 /// This checks the declared data extent but only decodes the selected frames.
 /// An ambiguous or changing key can leave [KeyCheck::key] unset.
+///
+/// # Errors
+///
+/// Returns [Error::InvalidKeyBudget] if either estimate would contain fewer
+/// than four frames or use more than half of the recording. A failed seek or
+/// truncated data returns [Error::Io]. Other errors follow [analyze_wav].
+///
+/// # Example
 ///
 /// ```no_run
 /// # fn main() -> Result<(), sonorill::Error> {
