@@ -18,8 +18,11 @@ PROFILES = ("default", "sound", "style", "discovery", "timbre_only")
 METRICS = ("top1", "hit5", "precision5", "ndcg5", "map")
 
 
-def trials(entries, *, combined=False):
+def trials(entries, *, combined=False, fixed_queries=None):
     """An artist or work appears only once. Compilations stay on one side."""
+    if fixed_queries is not None:
+        if not combined or not fixed_queries or not fixed_queries.issubset({e.artist for e in entries}):
+            raise ValueError("fixed queries need an artist subset and the combined pool")
     for field in ("artist", "work"):
         if len({getattr(e, field) for e in entries}) != len(entries):
             raise ValueError(f"expected one track per {field}")
@@ -33,6 +36,9 @@ def trials(entries, *, combined=False):
     for e in entries:
         pool = {i for i, other in enumerate(entries)
                 if e.album != other.album and (combined or e.gallery != other.gallery)}
+        if fixed_queries is not None and e.artist in fixed_queries:
+            # Retain the original indices for the two full rankings.
+            pool = {i for i in pool if entries[i].artist not in fixed_queries}
         relevant = {i for i in pool if entries[i].label == e.label}
         if len(pool) < CUTOFF or not relevant or relevant == pool:
             raise ValueError("each query needs at least five candidates and both hits and misses")
@@ -169,13 +175,17 @@ def score(plan, current, previous=None, *, draws=0, splits=None, artists=None):
     return result
 
 
-def evaluate(source, executable=None, baseline=None, *, draws=0, balanced_splits=False, artists=None):
+def evaluate(source, executable=None, baseline=None, *, draws=0, balanced_splits=False,
+             artists=None, fixed_catalog=False):
     if draws < 0 or draws == 1 or (draws and baseline is None):
         raise ValueError("use zero draws or at least two with a baseline")
+    if fixed_catalog and not artists:
+        raise ValueError("a fixed catalog requires query artists")
     items = local_entries(source, entry_type=Track)
     entries = [e for e, _ in items]
     opposite = trials(entries)
     combined = trials(entries, combined=True)
+    catalog = trials(entries, combined=True, fixed_queries=artists) if fixed_catalog else None
     indices = query_indices(opposite, artists)
     if draws and len({entries[i].label for i in indices}) < 2:
         raise ValueError("bootstrap requires at least two query labels")
@@ -201,6 +211,8 @@ def evaluate(source, executable=None, baseline=None, *, draws=0, balanced_splits
     if splits is not None:
         results["balanced_splits"] = score(opposite, current, previous, draws=draws,
                                            splits=splits, artists=artists)
+    if catalog is not None:
+        results["catalog"] = score(catalog, current, previous, draws=draws, artists=artists)
     return results
 
 
@@ -214,6 +226,8 @@ if __name__ == "__main__":
                         help="average all equal-count album splits (one label per album)")
     parser.add_argument("--query-artists", type=Path,
                         help="UTF-8 file with one query artist per line, keeping all candidates")
+    parser.add_argument("--fixed-catalog", action="store_true",
+                        help="also exclude all query artists from the combined candidate pool")
     args = parser.parse_args()
     artists = None
     if args.query_artists:
@@ -221,5 +235,5 @@ if __name__ == "__main__":
         artists = {line.strip() for line in lines}
     print(json.dumps(evaluate(args.source, args.executable, args.baseline,
                               draws=args.bootstrap, balanced_splits=args.balanced_splits,
-                              artists=artists),
+                              artists=artists, fixed_catalog=args.fixed_catalog),
                      indent=2, allow_nan=False))

@@ -94,6 +94,26 @@ class ArtistSearchTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 trials(entries)
 
+    def test_fixed_catalog_excludes_all_queries_and_same_album_distractors(self):
+        entries = tracks()
+        artists = {"artist0", "artist3", "artist5"}
+        combined = trials(entries, combined=True)
+        plan = trials(entries, combined=True, fixed_queries=artists)
+        self.assertEqual(plan[0].pool, {2, 4, 6, 7, 8, 9, 10, 11})
+        self.assertEqual(plan[0].relevant, {6, 9})
+        ranking = orders(combined)
+        # Remove two held-out queries and a track on the same album.
+        ranking[0] = [3, 5, 1, 2, 6, 9]
+        first = measure(plan, ranking)[0]
+        self.assertEqual(first["top1"], 0)
+        self.assertAlmostEqual(first["map"], (1 / 2 + 2 / 3) / 2)
+        self.assertEqual(score(plan, {"default": ranking}, artists=artists)["query_count"], 3)
+        with self.assertRaisesRegex(ValueError, "fixed catalog"):
+            evaluate(None, fixed_catalog=True)
+        for invalid in (set(), {"absent"}, {"artist0", "artist3", "artist6", "artist9"}):
+            with self.assertRaises(ValueError):
+                trials(entries, combined=True, fixed_queries=invalid)
+
     def test_missing_results_are_misses_and_malformed_rankings_fail(self):
         plan = trials(tracks())
         empty = [[] for _ in plan]
@@ -183,7 +203,9 @@ class ArtistSearchTest(unittest.TestCase):
             with patch("artist_search.analyze") as analyze:
                 ranking = {"default": [[] for _ in tracks()]}
                 analyze.side_effect = lambda items, **kw: ([e for e, _ in items], [], ranking)
-                result = evaluate(manifest, current, baseline, draws=2)
+                result = evaluate(manifest, current, baseline, draws=2, fixed_catalog=True,
+                                  artists={"artist0", "artist1"})
+                self.assertEqual(result["catalog"]["query_count"], 2)
                 first, second = analyze.call_args_list
                 self.assertEqual(first.args, second.args)
                 self.assertEqual(first.kwargs["executable"], baseline)

@@ -90,6 +90,22 @@ class StabilityTest(unittest.TestCase):
         self.assertEqual(result["thresholds"][-1]["common"]["available"], 0)
         self.assertNotIn("baseline", summarize(current)["thresholds"][0])
 
+    def test_tonic_agreement_includes_parallel_keys_at_the_same_thresholds(self):
+        def report(key, confidence=0.5):
+            return {"key": key, "key_conf": confidence}
+
+        new = [report("A minor"), report("A major"), report("G major", 0.1), report("G minor")]
+        old = [report("A minor"), report("C major"), report("G major"), report(None, 0)]
+        result = summarize(new, old)
+        self.assertEqual(result["thresholds"][0]["current"]["agree"], 0)
+        self.assertEqual(result["tonic_thresholds"][2]["current"], {"available": 2, "agree": 2})
+        self.assertEqual(result["tonic_thresholds"][3]["current"], {"available": 1, "agree": 1})
+        for full, tonic in zip(result["thresholds"], result["tonic_thresholds"], strict=True):
+            self.assertEqual(full["minimum"], tonic["minimum"])
+            self.assertEqual(full["common"]["available"], tonic["common"]["available"])
+            self.assertEqual(tonic["common"]["gained"], 1)
+        self.assertNotIn("common", summarize(new)["tonic_thresholds"][0])
+
     def test_missing_or_incomplete_pairs_fail(self):
         for data in ([], [{"key": None, "key_conf": 0}] * 2):
             with self.assertRaises(ValueError):

@@ -41,8 +41,13 @@ def shifted_clips(paths, seconds=20, starts=DEFAULT_STARTS):
 
 def matches(reports, minimum, outcome):
     """Keep a slot for every pair so comparisons never mix eligibility sets."""
+    def agrees(left, right):
+        if outcome == "tonic":
+            return left.split()[0] == right.split()[0]
+        return relation(left, right) == outcome
+
     return [
-        relation(a["key"], b["key"]) == outcome
+        agrees(a["key"], b["key"])
         if all(r["key"] is not None and r["key_conf"] >= minimum for r in (a, b)) else None
         for a, b in zip(reports[::2], reports[1::2], strict=True)
     ]
@@ -57,16 +62,14 @@ def shared(old, current):
             if a is not None and b is not None]
 
 
-def summarize(reports, previous=None):
-    if not reports or len(reports) % 4:
-        raise ValueError("expected two complete pairs per recording of at least 60 seconds")
+def thresholds(reports, previous, outcome):
     rows = []
     for step in range(11):
         minimum = step / 20
-        current = matches(reports, minimum, "exact")
+        current = matches(reports, minimum, outcome)
         row = {"minimum": minimum, "current": counts(current)}
         if previous is not None:
-            old = matches(previous, minimum, "exact")
+            old = matches(previous, minimum, outcome)
             common = shared(old, current)
             row.update(baseline=counts(old), common={
                 "available": len(common),
@@ -76,7 +79,18 @@ def summarize(reports, previous=None):
                 "lost": common.count((True, False)),
             })
         rows.append(row)
-    result = {"recordings": len(reports) // 4, "pairs": len(reports) // 2, "thresholds": rows}
+    return rows
+
+
+def summarize(reports, previous=None):
+    if not reports or len(reports) % 4:
+        raise ValueError("expected two complete pairs per recording of at least 60 seconds")
+    result = {
+        "recordings": len(reports) // 4,
+        "pairs": len(reports) // 2,
+        "thresholds": thresholds(reports, previous, "exact"),
+        "tonic_thresholds": thresholds(reports, previous, "tonic"),
+    }
     if previous is not None:
         keys = [(a["key"], b["key"]) for a, b in zip(previous, reports, strict=True)]
         result["changed_availability"] = sum((a is None) != (b is None) for a, b in keys)
