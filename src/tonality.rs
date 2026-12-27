@@ -187,7 +187,7 @@ impl Evidence<'_> {
         // particular cut than the ending. Give this vote more of its
         // weight early in the same fade, keeping both endpoints fixed.
         let weight = context.sqrt();
-        let progression = self.signal.progression_support();
+        let progression = self.signal.progression_support(context);
         std::array::from_fn(|i| {
             let prominence = 0.5 * (self.signal.ending[i] / tail + chroma[i]);
             let closing = (0.375 * (prominence - 1.0 / 12.0)).min(0.1);
@@ -287,7 +287,7 @@ impl ChromaAccumulator {
     // A prominent bass note may itself be the dominant. Compare its share
     // in the bass with the share of fifths actually built on that pitch.
     // IV and V in the bass support a key, a flat second opposes both modes.
-    fn progression_support(&self) -> [f64; 12] {
+    fn progression_support(&self, context: f64) -> [f64; 12] {
         let roots = self.roots.iter().sum::<f64>();
         let low = self.bass.iter().sum::<f64>();
         let fifths = self.partial.fifths.iter().sum::<f64>();
@@ -295,6 +295,7 @@ impl ChromaAccumulator {
         if roots == 0.0 || low == 0.0 || fifths == 0.0 || clarity == 0.0 {
             return [0.0; 12];
         }
+        let limit = self.partial.progression_limit(context);
         // A few incidental pairs in a mostly single-note line carry little weight.
         let strength = fifths / (fifths + 0.08 * self.partial.pitched);
         std::array::from_fn(|i| {
@@ -308,7 +309,7 @@ impl ChromaAccumulator {
             // the direct comparison with its own bass carry more weight.
             let indirect = (1.0 - 2.0 * (pairs - 1.0 / 12.0)).clamp(0.0, 1.0);
             let contrast = pairs - bass(0) + indirect * (bass(5) + bass(7) - 2.0 * bass(1));
-            clarity * strength * support * (0.5 * contrast).clamp(-0.09375, 0.09375)
+            clarity * strength * support * (0.5 * contrast).clamp(-limit, limit)
         })
     }
 
@@ -578,16 +579,25 @@ impl PartialChords {
         (self.pitched / total).min(1.0)
     }
 
-    // Incidental pairs are common in a crowded mix. Discount the share
-    // of power explained by peaks by the fraction of windows with at
-    // least five prominent notes. Fade in between 3/8 and 1/2.
-    fn progression_clarity(&self) -> f64 {
+    fn crowded_share(&self) -> f64 {
         let total = self.cardinality.iter().sum::<f64>();
         if total == 0.0 {
             return 0.0;
         }
-        let crowded = self.cardinality[5..].iter().sum::<f64>() / total;
-        (8.0 * self.coverage() * (1.0 - crowded) - 3.0).clamp(0.0, 1.0)
+        self.cardinality[5..].iter().sum::<f64>() / total
+    }
+
+    // Discount the share of power explained by peaks by the fraction of
+    // windows with at least five prominent notes. Fade in from 3/8 to 1/2.
+    fn progression_clarity(&self) -> f64 {
+        (8.0 * self.coverage() * (1.0 - self.crowded_share()) - 3.0).clamp(0.0, 1.0)
+    }
+
+    // In a crowded mix an incidental fifth can give a large contrast even
+    // with good peak coverage. Cap only those strong votes more tightly
+    // during the transition. Leave sparse pairs and longer excerpts alone.
+    fn progression_limit(&self, context: f64) -> f64 {
+        0.09375 * (1.0 - 4.0 * self.crowded_share() * (1.0 - context)).max(0.5)
     }
 
     fn loop_support(&self) -> [f64; 12] {
@@ -848,11 +858,11 @@ mod tests {
             signal.roots[i] = 4.0;
             signal.roots[pitch(4)] = 26.0;
             signal.roots[pitch(7)] = 2.0;
-            assert_eq!(signal.progression_support(), [0.0; 12]);
+            assert_eq!(signal.progression_support(1.0), [0.0; 12]);
 
             signal.bass[pitch(5)] = 1.0;
             signal.bass[pitch(7)] = 1.0;
-            let vote = |s: &ChromaAccumulator| s.progression_support()[i];
+            let vote = |s: &ChromaAccumulator| s.progression_support(1.0)[i];
             let mut note = [0.0; 12];
             note[i] = 0.5;
             signal.partial.add(note, 1.0);
@@ -904,7 +914,7 @@ mod tests {
                 signal.bass[i] = share;
                 signal.bass[(i + offset) % 12] = 0.0625;
                 signal.bass[(i + 4) % 12] = 1.0 - share - 0.0625;
-                signal.progression_support()[i]
+                signal.progression_support(1.0)[i]
             };
             for offset in [1, 5, 7] {
                 let full = vote(1.0 / 12.0, offset);
@@ -928,7 +938,7 @@ mod tests {
             pair[0] = coverage / 2.0;
             pair[7] = coverage / 2.0;
             signal.partial.add(pair, 1.0);
-            signal.progression_support()[0]
+            signal.progression_support(1.0)[0]
         };
         assert_eq!(vote(0.0), 0.0);
         assert_eq!(vote(0.375), 0.0);
@@ -948,6 +958,35 @@ mod tests {
         assert_eq!(chords.progression_clarity(), 0.5);
         chords.add(window, 8.0);
         assert_eq!(chords.progression_clarity(), 0.0);
+    }
+
+    #[test]
+    fn crowded_excerpts_limit_only_large_progression_votes_during_the_fade() {
+        let mut signal = ChromaAccumulator {
+            roots: [1.0; 12],
+            ..Default::default()
+        };
+        signal.partial.cardinality[2] = 3.0;
+        signal.partial.cardinality[5] = 1.0;
+        signal.partial.pitched = 4.0;
+        signal.partial.fifths[0] = 1.0;
+        signal.partial.fifths[2] = 1.0;
+        for bass in [0.0, 1.0] {
+            signal.bass[0] = bass;
+            signal.bass[2] = 1.0 - bass;
+            let vote = |context| signal.progression_support(context)[0];
+            let full = vote(1.0);
+            assert!(if bass == 0.0 { full > 0.0 } else { full < 0.0 });
+            assert_eq!(vote(0.25), 0.5 * full);
+            assert!((vote(0.75) - 0.75 * full).abs() < 1e-14);
+        }
+
+        // A small difference between bass and pair share is below both caps.
+        signal.bass[0] = 0.4375;
+        signal.bass[2] = 0.5625;
+        let full = signal.progression_support(1.0)[0];
+        assert!(full > 0.0);
+        assert_eq!(signal.progression_support(0.25)[0], full);
     }
 
     #[test]
