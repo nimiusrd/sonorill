@@ -14,7 +14,7 @@ from benchmark import analyze
 from different import CUTOFF, chance, local_entries
 
 Trial = namedtuple("Trial", "artist side pool target")
-PROFILES = ("default", "sound", "style", "timbre_only", "arrangement", "performance")
+PROFILES = ("default", "sound", "discovery", "style", "timbre_only", "arrangement", "performance")
 
 
 def trials(entries, *, combined=False):

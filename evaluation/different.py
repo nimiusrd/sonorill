@@ -13,7 +13,8 @@ from benchmark import HELD_OUT_PLAYERS, analyze, guitarset_source, style
 from versions import pcm_digest
 
 Entry = namedtuple("Entry", "work label gallery")
-PROFILES = ("default", "arrangement", "performance", "sound", "style", "segment", "timbre_only")
+PROFILES = ("default", "arrangement", "performance", "sound", "discovery", "style",
+            "segment", "timbre_only")
 CUTOFF = 5
 DISCOUNTS = [1 / log2(i + 2) for i in range(CUTOFF)]
 
