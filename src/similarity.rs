@@ -166,10 +166,10 @@ impl SimilarityWeights {
     /// using tempo as a weak cue. Ignore key and absolute level.
     /// Artist and album metadata never enter the comparison.
     pub const DISCOVERY: Self = Self {
-        timbre: 70,
+        timbre: 60,
         tempo: 5,
-        rhythm: 10,
-        structure: 15,
+        rhythm: 15,
+        structure: 20,
         ..Self::ZERO
     };
 
@@ -457,8 +457,10 @@ impl TrackFeatures {
                     .map(|(u, v)| (u - v).powi(2))
                     .sum::<f64>();
                 let rms = (squared / BANDS as f64).sqrt();
-                let modulation = (1.0 + 2.0 * rms).recip();
-                0.75 * full + 0.25 * modulation
+                let modulation = (1.0 + 4.0 * rms).recip();
+                // One intermittent band must not overrule the spectrum
+                // and envelope. Limit the change in timbre to 3/128.
+                full + 0.375 * (modulation - full).clamp(-0.0625, 0.0625)
             }
             _ => full,
         };

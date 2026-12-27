@@ -471,22 +471,26 @@ fn discovery_uses_band_modulation_when_both_tracks_have_enough_context() {
     let different = track(64, Some(0.75));
     let full = compare(different);
     assert_eq!(Some(full), different.similarity(&seed, weights));
-    assert_eq!(full.timbre, 0.875);
+    assert_eq!(full.timbre, 1.0 - 3.0 / 128.0);
     assert_eq!(full.tempo, None);
     assert_eq!(
         full.score,
-        (70.0 * full.timbre + 10.0 * full.rhythm + 15.0 * full.structure) / 95.0
+        (60.0 * full.timbre + 15.0 * full.rhythm + 20.0 * full.structure) / 95.0
     );
     assert_eq!(compare(track(64, None)).timbre, 1.0);
     assert_eq!(compare(track(32, Some(0.75))).timbre, 1.0);
-    assert_eq!(compare(track(48, Some(0.75))).timbre, 0.9375);
+    assert_eq!(compare(track(48, Some(0.75))).timbre, 1.0 - 3.0 / 256.0);
     assert_eq!(compare(track(1024, Some(0.75))).timbre, 1.0);
-    // A single band with a large change can stand out against 23 quiet bands.
+    // A small change is continuous until the cap. A single extreme
+    // band cannot lower the score any further.
+    let near = compare(track(64, Some(0.26))).timbre;
+    assert!((near - (1.0 + 0.375 * (1.0 / 1.04 - 1.0))).abs() < 1e-12);
+    assert!(full.timbre < near && near < 1.0);
     report.frames = u64::from(rate) * 64;
     let mut one_band = [0.25; 24];
     one_band[20] += 6.0;
     report.texture.spectral_modulation = Some(one_band);
-    assert!(compare(report.features().unwrap()).timbre < full.timbre);
+    assert_eq!(compare(report.features().unwrap()).timbre, full.timbre);
     let catalog = BTreeMap::from([(0, seed), (1, different), (2, seed)]);
     let hits = find_similar(&catalog, &0, 2, weights);
     assert_eq!(*hits[0].id, 2);

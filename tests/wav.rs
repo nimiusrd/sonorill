@@ -329,7 +329,7 @@ fn cli_arrangement_matches_explicit_weights_on_different_recordings() {
     ]);
     let balanced = search(&[]);
     let discovery = search(&["--profile", "discovery"]);
-    let acoustic = search(&["--weights", "timbre=70,tempo=5,rhythm=10,structure=15"]);
+    let acoustic = search(&["--weights", "timbre=60,tempo=5,rhythm=15,structure=20"]);
     fs::remove_dir_all(&root).unwrap();
     assert!(discovery.status.success() && acoustic.status.success());
     assert_eq!(discovery.stdout, acoustic.stdout);
