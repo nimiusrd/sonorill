@@ -10,7 +10,10 @@ import subprocess
 import wave
 
 from benchmark import HELD_OUT_PLAYERS, analyze, clip_bytes, guitarset_source
-from modes import annotated_key, breakdown, compare, labeled_files, relation, summary, transpose
+from modes import (
+    annotated_key, breakdown, compare, labeled_files, relation, summary, tonic_counts, transpose,
+)
+from stability import shared
 
 
 def rotations(source, divisions=3):
@@ -32,8 +35,8 @@ def rotations(source, divisions=3):
         yield output.getvalue()
 
 
-def loop_inputs(manifest, divisions, *, include_long=False):
-    for (number, ref), path in labeled_files(manifest):
+def loop_inputs(manifest, divisions, *, include_long=False, tonic_only=False):
+    for (number, ref), path in labeled_files(manifest, tonic_only=tonic_only):
         with wave.open(str(path), "rb") as source:
             short = source.getnframes() < 8 * source.getframerate()
             if short or include_long:
@@ -85,9 +88,9 @@ def bar_inputs(root, divisions, *, bars=4, offset=0):
                             yield (group, (name, i), key), cut
 
 
-def adjacent_inputs(manifest):
+def adjacent_inputs(manifest, *, tonic_only=False):
     """Use the same recordings for every duration. Center the union of each pair."""
-    for (number, ref), path in labeled_files(manifest):
+    for (number, ref), path in labeled_files(manifest, tonic_only=tonic_only):
         with wave.open(str(path), "rb") as source:
             rate = source.getframerate()
             n = source.getnframes()
@@ -120,7 +123,7 @@ def guitar_inputs(root, seconds=6):
                         yield (split, (name, pct), key), clip_bytes(source, offset, seconds * rate)
 
 
-def pair_outcomes(rows, column):
+def pair_outcomes(rows, column, tonic_only=False):
     """Compare each later start with the first. Missing keys can never agree."""
     for ref, versions in rows:
         anchor = versions[0][column]
@@ -128,40 +131,74 @@ def pair_outcomes(rows, column):
             other = entry[column]
             if anchor is None or other is None:
                 yield None
+            elif tonic_only:
+                left, right = anchor.split()[0], other.split()[0]
+                if left == right == ref:
+                    yield "both_correct"
+                else:
+                    yield "exact" if left == right else "other"
             elif anchor == other == ref:
                 yield "both_correct"
             else:
                 yield relation(anchor, other)
 
 
-def pair_counts(outcomes):
+def pair_counts(outcomes, tonic_only=False):
     known = [v for v in outcomes if v is not None]
-    return {
+    result = {
         "available": len(known),
         "agree": known.count("exact") + known.count("both_correct"),
         "both_correct": known.count("both_correct"),
-        "relative_switches": known.count("relative"),
-        "parallel_switches": known.count("parallel"),
     }
+    if not tonic_only:
+        result.update(relative_switches=known.count("relative"), parallel_switches=known.count("parallel"))
+    return result
 
 
-def summarize(rows, baseline):
+def tonic_breakdown(records, baseline):
+    """Score a tonic-only annotation without inventing a reference mode."""
+    def outcomes(column):
+        result = []
+        for row in records:
+            key = row[column]
+            if key is None:
+                result.append(None)
+            else:
+                result.append("exact" if key.split()[0] == row[0] else "other")
+        return result
+
+    current = outcomes(1)
+    previous = outcomes(2) if baseline else None
+    result = {"n": len(records), "tonic": tonic_counts(current, previous),
+              "current": {"unknown": current.count(None)}}
+    if previous is not None:
+        common = shared(current, previous)
+        result.update(previous={"unknown": previous.count(None)}, common={
+            "n": len(common),
+            "tonic": tonic_counts([a for a, _ in common], [b for _, b in common]),
+        })
+    return result
+
+
+def summarize(rows, baseline, tonic_only=False):
     anchors = [(ref, *versions[0]) for ref, versions in rows]
     moved = [(ref, *entry) for ref, versions in rows for entry in versions[1:]]
-    values = list(pair_outcomes(rows, 0))
+    score = tonic_breakdown if tonic_only else breakdown
+    values = list(pair_outcomes(rows, 0, tonic_only))
     result = {
-        "anchor": breakdown(anchors, baseline),
-        "anchor_by_mode": summary(anchors, baseline),
-        "moved": breakdown(moved, baseline),
-        "pairs": len(values), "current": pair_counts(values),
+        "anchor": score(anchors, baseline),
+        "moved": score(moved, baseline),
+        "pairs": len(values), "current": pair_counts(values, tonic_only),
     }
+    if not tonic_only:
+        result["anchor_by_mode"] = summary(anchors, baseline)
     if baseline:
-        previous = list(pair_outcomes(rows, 1))
+        previous = list(pair_outcomes(rows, 1, tonic_only))
         common = [(a, b) for a, b in zip(previous, values, strict=True)
                   if a is not None and b is not None]
-        result.update(previous=pair_counts(previous), common={
-            "previous": pair_counts(a for a, _ in common),
-            "current": pair_counts(b for _, b in common),
+        result.update(previous=pair_counts(previous, tonic_only), common={
+            "previous": pair_counts((a for a, _ in common), tonic_only),
+            "current": pair_counts((b for _, b in common), tonic_only),
         })
     return result
 
@@ -193,7 +230,7 @@ def loop_comparison(items, size, cli, baseline, baseline_loop_cli):
             yield label, (current["key"], old_key)
 
 
-def evaluate(items, size, baseline=None, *, loop_cli=None, baseline_loop_cli=None):
+def evaluate(items, size, baseline=None, *, loop_cli=None, baseline_loop_cli=None, tonic_only=False):
     if baseline_loop_cli and (not loop_cli or baseline):
         raise ValueError("compare two loop CLIs without an ordinary baseline")
     groups = defaultdict(list)
@@ -208,9 +245,9 @@ def evaluate(items, size, baseline=None, *, loop_cli=None, baseline_loop_cli=Non
         groups[group].append((ref, [keys for _, keys in batch]))
     if not groups:
         raise ValueError("no eligible inputs")
-    result = {k: summarize(rows, paired) for k, rows in groups.items()}
+    result = {k: summarize(rows, paired, tonic_only) for k, rows in groups.items()}
     if len(groups) > 1:
-        result["all"] = summarize([row for rows in groups.values() for row in rows], paired)
+        result["all"] = summarize([row for rows in groups.values() for row in rows], paired, tonic_only)
     return result
 
 
@@ -228,7 +265,11 @@ if __name__ == "__main__":
     parser.add_argument("--baseline", type=Path, help="earlier examples/evaluate binary")
     parser.add_argument("--baseline-loop-cli", type=Path, help="compare --loop-cli with this earlier loop CLI")
     parser.add_argument("--include-long", action="store_true", help="also evaluate loops of 8 seconds or more")
+    parser.add_argument("--tonic-only", action="store_true",
+                        help="read tonic/wav columns and score pitch class only (loops or adjacent)")
     args = parser.parse_args()
+    if args.tonic_only and args.corpus not in ("loops", "adjacent"):
+        parser.error("--tonic-only requires a local loops or adjacent manifest")
     if args.baseline_loop_cli and (not args.loop_cli or args.baseline):
         parser.error("--baseline-loop-cli requires --loop-cli and excludes --baseline")
     if args.seconds is not None and args.corpus != "guitarset":
@@ -244,15 +285,15 @@ if __name__ == "__main__":
         items = bar_inputs(args.source, size, bars=args.bars_per_loop or 4, offset=args.bar_offset or 0)
     elif args.corpus == "loops":
         size = args.divisions or 3
-        items = loop_inputs(args.source, size, include_long=args.include_long)
+        items = loop_inputs(args.source, size, include_long=args.include_long, tonic_only=args.tonic_only)
     else:
         if args.divisions is not None or args.loop_cli or args.semitones is not None:
             parser.error("loop options apply only to loops and bars")
         size = 2
         items = (guitar_inputs(args.source, args.seconds or 6) if args.corpus == "guitarset"
-                 else adjacent_inputs(args.source))
+                 else adjacent_inputs(args.source, tonic_only=args.tonic_only))
     if args.semitones is not None:
         items = transposed_cycles(items, args.semitones)
     result = evaluate(items, size, args.baseline, loop_cli=args.loop_cli,
-                      baseline_loop_cli=args.baseline_loop_cli)
+                      baseline_loop_cli=args.baseline_loop_cli, tonic_only=args.tonic_only)
     print(json.dumps(result, indent=2, allow_nan=False))

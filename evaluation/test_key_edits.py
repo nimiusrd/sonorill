@@ -25,6 +25,23 @@ class KeyEditsTest(unittest.TestCase):
         self.assertEqual(tonic["common"]["current"], 2)
         self.assertEqual(tonic["common"]["lost"], 0)
 
+    def test_repeating_an_error_does_not_count_as_two_correct_estimates(self):
+        pairs = [
+            (("B minor", "E minor", "B minor"), ("C minor", "F minor", "C minor")),
+            (("D major", "D minor", "G major"), ("E major", "E minor", "A major")),
+            (("A minor", "A minor", None), ("B minor", "B minor", "B minor")),
+        ]
+        result = agreement(iter(pairs))
+        self.assertEqual(result["current"], {"available": 3, "agree": 3})
+        self.assertEqual(result["both_correct"], {
+            "previous": 1, "current": 1,
+            "common": {"available": 2, "previous": 1, "current": 0, "gained": 0, "lost": 1},
+        })
+        tonic = agreement(pairs, tonic_only=True)["both_correct"]
+        self.assertEqual(tonic["current"], 2)
+        self.assertEqual(tonic["common"]["gained"], 1)
+        self.assertEqual(tonic["common"]["lost"], 1)
+
     def test_expected_ranges_and_accuracy(self):
         data = io.BytesIO()
         with wave.open(data, "wb") as stream:

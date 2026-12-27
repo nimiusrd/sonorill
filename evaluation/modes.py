@@ -95,17 +95,21 @@ def summary(records, baseline):
     }
 
 
-def labeled_files(manifest):
+def labeled_files(manifest, *, tonic_only=False):
     seen = set()
     with manifest.open(encoding="utf-8-sig", newline="") as source:
         rows = csv.reader(source, delimiter="\t", strict=True)
-        if next(rows, None) != ["key", "wav"]:
-            raise ValueError("expected key and wav columns")
+        label = "tonic" if tonic_only else "key"
+        if next(rows, None) != [label, "wav"]:
+            raise ValueError(f"expected {label} and wav columns")
         for n, row in enumerate(rows, 2):
             if len(row) != 2 or not row[1].strip():
                 raise ValueError(f"missing recording on line {n}")
             fields = row[0].split()
-            if len(fields) != 2 or fields[0] not in NOTES or fields[1] not in ("major", "minor"):
+            if tonic_only:
+                if len(fields) != 1 or fields[0] not in NOTES:
+                    raise ValueError(f"expected a sharp or natural tonic on line {n}")
+            elif len(fields) != 2 or fields[0] not in NOTES or fields[1] not in ("major", "minor"):
                 raise ValueError(f"expected a sharp or natural tonic and major/minor on line {n}")
             path = manifest.parent / row[1]
             digest = pcm_digest(path)
@@ -171,14 +175,14 @@ def annotated_key(annotations, name):
 
 def transpose(data, ref, steps):
     """Change playback rate and reference tonic together. This also changes tempo."""
-    root, mode = ref.split()
+    root, space, mode = ref.partition(" ")
     tonic = NOTES[(NOTES.index(root) + steps) % 12]
     output = io.BytesIO()
     with wave.open(io.BytesIO(data), "rb") as source, wave.open(output, "wb") as target:
         target.setparams(source.getparams())
         target.setframerate(round(source.getframerate() * 2 ** (steps / 12)))
         target.writeframes(source.readframes(source.getnframes()))
-    return f"{tonic} {mode}", output.getvalue()
+    return tonic + space + mode, output.getvalue()
 
 
 def shifted_inputs(names, audio, annotations, steps, clips):

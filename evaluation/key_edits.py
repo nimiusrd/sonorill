@@ -53,26 +53,37 @@ def interval(record, column, tonic_only):
     return steps if tonic_only else (steps, mode)
 
 
-def agreement(pairs, tonic_only=False):
-    """Undo each reference shift. An unchanged wrong answer also agrees."""
-    def matches(column):
-        result = []
-        for a, b in pairs:
-            x, y = interval(a, column, tonic_only), interval(b, column, tonic_only)
-            result.append(None if x is None or y is None else x == y)
-        return result
-
-    old, new = matches(2), matches(1)
+def common_counts(old, new):
     both = shared(old, new)
+    return {
+        "available": len(both),
+        "previous": sum(a for a, _ in both),
+        "current": sum(b for _, b in both),
+        "gained": both.count((False, True)),
+        "lost": both.count((True, False)),
+    }
+
+
+def agreement(pairs, tonic_only=False):
+    """Separate a repeatable estimate from two correct answers after undoing shifts."""
+    old, new, old_correct, new_correct = [], [], [], []
+    for a, b in pairs:
+        for column, matches, correct in ((2, old, old_correct), (1, new, new_correct)):
+            x, y = interval(a, column, tonic_only), interval(b, column, tonic_only)
+            if x is None or y is None:
+                matches.append(None)
+                correct.append(None)
+            else:
+                matches.append(x == y)
+                correct.append(x == interval(a, 0, tonic_only) and y == interval(b, 0, tonic_only))
     return {
         "previous": counts(old),
         "current": counts(new),
-        "common": {
-            "available": len(both),
-            "previous": sum(a for a, _ in both),
-            "current": sum(b for _, b in both),
-            "gained": both.count((False, True)),
-            "lost": both.count((True, False)),
+        "common": common_counts(old, new),
+        "both_correct": {
+            "previous": old_correct.count(True),
+            "current": new_correct.count(True),
+            "common": common_counts(old_correct, new_correct),
         },
     }
 

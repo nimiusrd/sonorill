@@ -30,6 +30,43 @@ def frames(blob):
 
 
 class PhaseTests(unittest.TestCase):
+    def test_tonic_only_manifest_keeps_modes_unspecified_after_transposition(self):
+        with TemporaryDirectory() as tmp:
+            table = Path(tmp) / "tonics.tsv"
+            (table.parent / "clip.wav").write_bytes(audio(32))
+            table.write_text("tonic\twav\nB\tclip.wav\n")
+            with self.assertRaisesRegex(ValueError, "key and wav"):
+                list(loop_inputs(table, 3))
+            items = loop_inputs(table, 3, include_long=True, tonic_only=True)
+            shifted = transposed_cycles(items, 2)
+            self.assertEqual([tag for tag, _ in shifted], [("at_least_8s", 2, "C#")] * 3)
+            adjacent = list(adjacent_inputs(table, tonic_only=True))
+            self.assertEqual([tag[2] for tag, _ in adjacent], ["B"] * 10)
+            for bad in ["B minor", "", "Db", "H"]:
+                table.write_text(f"tonic\twav\n{bad}\tclip.wav\n")
+                with self.assertRaisesRegex(ValueError, "tonic"):
+                    list(loop_inputs(table, 3, tonic_only=True))
+
+    def test_tonic_only_pairs_ignore_modes_and_separate_consistency_from_accuracy(self):
+        rows = [
+            ("A", [("A minor", "E major"), ("A major", "E minor")]),
+            ("C#", [("B major", "C# minor"), ("B minor", None)]),
+            ("G", [(None, "G major"), ("G minor", "D major")]),
+        ]
+        result = summarize(rows, True, tonic_only=True)
+        self.assertNotIn("anchor_by_mode", result)
+        self.assertEqual(result["anchor"]["tonic"], {
+            "current": 1, "previous": 2, "gained": 1, "lost": 2,
+        })
+        self.assertEqual(result["anchor"]["common"]["n"], 2)
+        self.assertEqual(result["anchor"]["common"]["tonic"]["lost"], 1)
+        self.assertEqual(result["anchor"]["current"]["unknown"], 1)
+        self.assertEqual(result["current"], {"available": 2, "agree": 2, "both_correct": 1})
+        self.assertEqual(result["previous"], {"available": 2, "agree": 1, "both_correct": 0})
+        self.assertEqual(result["common"]["current"]["available"], 1)
+        self.assertEqual(result["moved"]["tonic"]["current"], 2)
+        self.assertEqual(summarize(rows, False, tonic_only=True)["anchor"]["tonic"], {"current": 1})
+
     def test_transposition_preserves_cuts_channels_and_original_duration_group(self):
         original = audio(11, 44_100)
         with wave.open(io.BytesIO(original), "rb") as source:
