@@ -27,7 +27,8 @@ def recordings(source, local):
                 yield annotated_key(annotations, name), audio.read(name + "_mic.wav")
 
 
-def edits(items):
+def edits(items, *, chromatic=False):
+    steps = [n for n in range(-5, 7) if n] if chromatic else (-2, 2)
     for i, (ref, data) in enumerate(items):
         yield (i, "original", ref), data
         with wave.open(io.BytesIO(data), "rb") as stream:
@@ -38,7 +39,7 @@ def edits(items):
                 if frames <= 0:
                     raise ValueError("each recording must be longer than four seconds")
                 yield (i, f"trim_{left}_{right}", ref), clip_bytes(stream, start, frames)
-        for step in (-2, 2):
+        for step in steps:
             shifted, audio = transpose(data, ref, step)
             yield (i, f"shift_{step}", shifted), audio
 
@@ -88,6 +89,8 @@ def summarize(rows):
             groups[name].append(pair)
             if name.startswith("trim_") and name != "trim_1_1":
                 groups["additional_trims"].append(pair)
+            if name.startswith("shift_") and name not in ("shift_-2", "shift_2"):
+                groups["additional_shifts"].append(pair)
     if not originals:
         raise ValueError("no recordings")
     result = {"original": breakdown(list(originals.values()), True)}
@@ -104,7 +107,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="GuitarSet directory or key/wav TSV with --local")
     parser.add_argument("--local", action="store_true", help="use a labeled WAV manifest")
+    parser.add_argument("--chromatic", action="store_true",
+                        help="test all 12 tonics at playback rates from -5 to +6 semitones")
     parser.add_argument("--baseline", type=Path, required=True, help="earlier examples/evaluate binary")
     args = parser.parse_args()
-    inputs = edits(recordings(args.source, args.local))
+    inputs = edits(recordings(args.source, args.local), chromatic=args.chromatic)
     print(json.dumps(summarize(compare(inputs, args.baseline)), indent=2, allow_nan=False))

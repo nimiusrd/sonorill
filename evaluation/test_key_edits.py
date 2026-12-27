@@ -42,6 +42,17 @@ class KeyEditsTest(unittest.TestCase):
         self.assertEqual(result["shift_2"]["key"]["current"]["agree"], 1)
         self.assertEqual(result["original"]["previous"]["unknown"], 1)
 
+        chromatic = list(edits([("B major", data.getvalue())], chromatic=True))
+        keys = [ref for (_, name, ref), _ in chromatic if not name.startswith("trim_")]
+        self.assertEqual(len(set(keys)), 12)
+        self.assertEqual(len(keys), 12)
+        extra = summarize((meta, (meta[2], "B major")) for meta, _ in chromatic)
+        shifted = extra["additional_shifts"]
+        self.assertEqual(shifted["accuracy"]["n"], 9)
+        self.assertEqual(shifted["key"]["common"]["previous"], 0)
+        self.assertEqual(shifted["key"]["common"]["current"], 9)
+        self.assertEqual(extra["shift_2"]["accuracy"]["n"], 1)
+
     def test_too_short_or_empty(self):
         with self.assertRaisesRegex(ValueError, "no recordings"):
             summarize([])
