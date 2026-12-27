@@ -39,6 +39,9 @@ fn cepstrum_survives_gain_polarity_and_incomplete_stereo_frames() {
         stereo.process(chunk).unwrap();
     }
     let stereo = stereo.finish().unwrap().texture;
+    let left = mono.spectral_modulation.unwrap();
+    let right = stereo.spectral_modulation.unwrap();
+    assert!(left.iter().zip(right).all(|(x, y)| (x - y).abs() < 1e-10));
     let b = stereo.mfcc.unwrap();
     let correlations = mono.mfcc_correlations.unwrap();
     assert_eq!(correlations, stereo.mfcc_correlations.unwrap());
@@ -66,6 +69,8 @@ fn only_comparable_long_tracks_use_joint_motion_to_break_a_tie() {
         analyzer.finish().unwrap()
     };
     let mut report = measure(330.0);
+    // Isolate the original cepstral blend when modulation is unavailable.
+    report.texture.spectral_modulation = None;
     let a = report.texture.mfcc_correlations.unwrap();
     let b = measure(1760.0).texture.mfcc_correlations.unwrap();
     assert!(a.similarity(&b) < 1.0);

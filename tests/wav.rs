@@ -274,6 +274,7 @@ fn cli_search_recurses_deduplicates_and_skips_unusable_candidates() {
         "arrangement",
         "performance",
         "sound",
+        "discovery",
         "style",
         "segment",
     ]
@@ -327,7 +328,12 @@ fn cli_arrangement_matches_explicit_weights_on_different_recordings() {
         "timbre=5,harmony=40,tempo=5,rhythm=10,energy=5,structure=35",
     ]);
     let balanced = search(&[]);
+    let discovery = search(&["--profile", "discovery"]);
+    let acoustic = search(&["--weights", "timbre=70,tempo=5,rhythm=10,structure=15"]);
     fs::remove_dir_all(&root).unwrap();
+    assert!(discovery.status.success() && acoustic.status.success());
+    assert_eq!(discovery.stdout, acoustic.stdout);
+    assert_ne!(discovery.stdout, balanced.stdout);
     assert!(preset.status.success() && explicit.status.success() && balanced.status.success());
     assert_eq!(preset.stdout, explicit.stdout);
     assert_ne!(preset.stdout, balanced.stdout);

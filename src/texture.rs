@@ -18,6 +18,11 @@ pub struct Texture {
     /// 62.5 Hz, then third-octaves, with an open upper band. Each value is
     /// in 0..=1. None without two non-silent windows.
     pub spectral_change: Option<[f64; BANDS]>,
+    /// RMS change in each band's relative amplitude, divided by its
+    /// mean amplitude plus 0.0025. Unlike [Self::spectral_change], this
+    /// emphasizes intermittent attacks even away from the loudest bands.
+    /// Values lie in 0..=400. None without two non-silent windows.
+    pub spectral_modulation: Option<[f64; BANDS]>,
     /// Mean absolute difference from the next lower band within each
     /// non-silent window, using the same relative amplitudes and weighting.
     /// The first band is compared to zero. None on silence.
@@ -44,6 +49,8 @@ pub(crate) struct SpectralChange {
     ends: [usize; BANDS],
     previous: Option<[f64; BANDS]>,
     change: [f64; BANDS],
+    squared_change: [f64; BANDS],
+    amplitude: [f64; BANDS],
     weight: f64,
     edges: [f64; BANDS],
     edge_weight: f64,
@@ -66,6 +73,8 @@ impl SpectralChange {
             ends,
             previous: None,
             change: [0.0; BANDS],
+            squared_change: [0.0; BANDS],
+            amplitude: [0.0; BANDS],
             weight: 0.0,
             edges: [0.0; BANDS],
             edge_weight: 0.0,
@@ -93,14 +102,17 @@ impl SpectralChange {
         // Measure contrast before averaging. Peaks that trade places in
         // neighboring bands would disappear in the mean spectrum.
         let mut lower = 0.0;
-        for (edge, &amplitude) in self.edges.iter_mut().zip(&current) {
-            *edge += weight * (amplitude - lower).abs();
+        for (i, &amplitude) in current.iter().enumerate() {
+            self.edges[i] += weight * (amplitude - lower).abs();
+            self.amplitude[i] += weight * amplitude;
             lower = amplitude;
         }
         self.edge_weight += weight;
         if let Some(last) = self.previous.replace(current) {
             for i in 0..BANDS {
-                self.change[i] += weight * (current[i] - last[i]).abs();
+                let delta = (current[i] - last[i]).abs();
+                self.change[i] += weight * delta;
+                self.squared_change[i] += weight * delta * delta;
             }
             self.weight += weight;
         }
@@ -114,9 +126,23 @@ impl SpectralChange {
         (self.weight > 0.0).then(|| self.change.map(|x| x / self.weight))
     }
 
+    fn modulation(&self) -> Option<[f64; BANDS]> {
+        // Count all windows for the mean, only transitions for the RMS.
+        // A floor of 0.25% of the total amplitude limits the contribution
+        // of very quiet bands. Both measurements are gain independent.
+        (self.weight > 0.0).then(|| {
+            std::array::from_fn(|i| {
+                let rms = (self.squared_change[i] / self.weight).sqrt();
+                let mean = self.amplitude[i] / self.edge_weight;
+                rms / (mean + 0.0025)
+            })
+        })
+    }
+
     pub(crate) fn write_to(self, texture: &mut Texture) {
         texture.spectral_edges = self.edges();
         texture.spectral_change = self.finish();
+        texture.spectral_modulation = self.modulation();
         texture.pitch_contour = self.pitch.finish();
         texture.mfcc_correlations = self.cepstrum.as_ref().and_then(Cepstrum::correlations);
         texture.mfcc = self.cepstrum.and_then(Cepstrum::finish);
@@ -186,6 +212,41 @@ impl OnsetCorrelation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn intermittent_attacks_and_even_changes_can_have_the_same_mean() {
+        let mut silence = SpectralChange::new(4096);
+        let mut bins = [0.0; FFT_SIZE / 2 + 1];
+        silence.push(&bins);
+        assert_eq!(silence.modulation(), None);
+        bins[62] = 1.0;
+        silence.push(&bins);
+        assert_eq!(silence.modulation(), None);
+        silence.push(&bins);
+        assert_eq!(silence.modulation(), Some([0.0; BANDS]));
+
+        let measure = |levels: [f64; 5], gain: f64| {
+            let mut signal = SpectralChange::new(4096);
+            let mut bins = [0.0; FFT_SIZE / 2 + 1];
+            for share in levels {
+                // Constant power in two bands. Equal power also gives
+                // equal relative amplitudes at the midpoint.
+                bins[62] = gain * share;
+                bins[63] = gain * (1.0 - share);
+                signal.push(&bins);
+            }
+            (signal.finish().unwrap(), signal.modulation().unwrap())
+        };
+        let bursts = [0.0, 1.0, 1.0, 0.0, 0.0];
+        let (mean, sharp) = measure(bursts, 1.0);
+        let (even_mean, even) = measure([0.0, 0.5, 1.0, 0.5, 0.0], 1.0);
+        assert_eq!(mean, even_mean);
+        assert!((sharp[0] - 0.5_f64.sqrt() / 0.4025).abs() < 1e-12);
+        assert!((even[0] - 0.5 / 0.4025).abs() < 1e-12);
+        assert!(sharp[0] > even[0]);
+        assert!(sharp[2..].iter().all(|&v| v == 0.0));
+        assert_eq!(measure(bursts, 16.0), (mean, sharp));
+    }
 
     #[test]
     fn adjacent_band_contrast_is_measured_before_time_averaging() {

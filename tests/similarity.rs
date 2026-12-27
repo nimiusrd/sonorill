@@ -451,6 +451,49 @@ fn local_spectral_contrast_tolerates_small_pitch_shifts_and_quiet_bands() {
 }
 
 #[test]
+fn discovery_uses_band_modulation_when_both_tracks_have_enough_context() {
+    let rate = 44_100;
+    let mut analyzer = Analyzer::new(rate, 1).unwrap();
+    let input: Vec<_> = (0..rate)
+        .map(|i| (TAU * 220.0 * f64::from(i) / f64::from(rate)).sin() as f32)
+        .collect();
+    analyzer.process(&input).unwrap();
+    let mut report = analyzer.finish().unwrap();
+    assert!(report.texture.spectral_modulation.is_some());
+    let mut track = |seconds: u64, modulation: Option<f64>| {
+        report.frames = u64::from(rate) * seconds;
+        report.texture.spectral_modulation = modulation.map(|v| [v; 24]);
+        report.features().unwrap()
+    };
+    let seed = track(64, Some(0.25));
+    let weights = SimilarityWeights::DISCOVERY;
+    let compare = |other| seed.similarity(&other, weights).unwrap();
+    let different = track(64, Some(0.75));
+    let full = compare(different);
+    assert_eq!(Some(full), different.similarity(&seed, weights));
+    assert_eq!(full.timbre, 0.875);
+    assert_eq!(full.tempo, None);
+    assert_eq!(
+        full.score,
+        (70.0 * full.timbre + 10.0 * full.rhythm + 15.0 * full.structure) / 95.0
+    );
+    assert_eq!(compare(track(64, None)).timbre, 1.0);
+    assert_eq!(compare(track(32, Some(0.75))).timbre, 1.0);
+    assert_eq!(compare(track(48, Some(0.75))).timbre, 0.9375);
+    assert_eq!(compare(track(1024, Some(0.75))).timbre, 1.0);
+    // A single band with a large change can stand out against 23 quiet bands.
+    report.frames = u64::from(rate) * 64;
+    let mut one_band = [0.25; 24];
+    one_band[20] += 6.0;
+    report.texture.spectral_modulation = Some(one_band);
+    assert!(compare(report.features().unwrap()).timbre < full.timbre);
+    let catalog = BTreeMap::from([(0, seed), (1, different), (2, seed)]);
+    let hits = find_similar(&catalog, &0, 2, weights);
+    assert_eq!(*hits[0].id, 2);
+    assert_eq!(hits[0].similarity.score, 1.0);
+}
+
+#[test]
 fn texture_retains_only_finite_bounded_values_at_extreme_rates_and_levels() {
     for rate in [1, 8_000, 44_100, 96_000, u32::MAX] {
         let mut stream = Analyzer::new(rate, 1).unwrap();
@@ -460,6 +503,12 @@ fn texture_retains_only_finite_bounded_values_at_extreme_rates_and_levels() {
         let t = stream.finish().unwrap().texture;
         let bands = t.spectral_change.unwrap();
         assert!(bands.iter().all(|x| (0.0..=1.0).contains(x)));
+        assert!(
+            t.spectral_modulation
+                .unwrap()
+                .iter()
+                .all(|x| (0.0..=400.0).contains(x))
+        );
         assert!(
             t.spectral_edges
                 .unwrap()

@@ -64,6 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("arrangement", SimilarityWeights::ARRANGEMENT),
         ("performance", SimilarityWeights::PERFORMANCE),
         ("sound", SimilarityWeights::SOUND),
+        ("discovery", SimilarityWeights::DISCOVERY),
         ("style", SimilarityWeights::STYLE),
         (
             "timbre_only",

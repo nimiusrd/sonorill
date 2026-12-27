@@ -92,11 +92,12 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<(), Error> {
                     Some("arrangement") => Selection::Fixed(SimilarityWeights::ARRANGEMENT),
                     Some("performance") => Selection::Fixed(SimilarityWeights::PERFORMANCE),
                     Some("sound") => Selection::Fixed(SimilarityWeights::SOUND),
+                    Some("discovery") => Selection::Fixed(SimilarityWeights::DISCOVERY),
                     Some("style") => Selection::Fixed(SimilarityWeights::STYLE),
                     Some("segment") => Selection::Segment,
                     _ => {
                         return Err(invalid(
-                            "expected profile balanced, arrangement, performance, sound, style or segment",
+                            "expected profile balanced, arrangement, performance, sound, discovery, style or segment",
                         )
                         .into());
                     }

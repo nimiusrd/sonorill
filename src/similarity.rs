@@ -17,6 +17,7 @@ pub struct TrackFeatures {
     duration: f64,
     metrics: Metrics,
     change: Option<[f64; BANDS]>,
+    modulation: Option<[f64; BANDS]>,
     onset: Option<[f64; BINS]>,
     // Cache transformations once per recording.
     ranked_change: [f64; BANDS],
@@ -50,6 +51,7 @@ impl Report {
                 duration: self.duration_seconds(),
                 metrics: self.metrics,
                 change: self.texture.spectral_change,
+                modulation: self.texture.spectral_modulation,
                 onset: self.texture.onset_correlation,
                 ranked_change,
                 local: LocalTimbre::new(&self.texture),
@@ -160,6 +162,17 @@ impl SimilarityWeights {
         structure: 5,
     };
 
+    /// Find other music by instrumentation, rhythmic feel and dynamics,
+    /// using tempo as a weak cue. Ignore key and absolute level.
+    /// Artist and album metadata never enter the comparison.
+    pub const DISCOVERY: Self = Self {
+        timbre: 70,
+        tempo: 5,
+        rhythm: 10,
+        structure: 15,
+        ..Self::ZERO
+    };
+
     /// Compare level contours and rhythmic feel across pieces without absolute pitch classes.
     pub const STYLE: Self = Self {
         timbre: 10,
@@ -209,7 +222,7 @@ pub struct Similarity {
     pub score: f64,
     /// Spectral changes, band overlap, brightness, bass and MFCCs. Includes
     /// local spectral contrast for excerpts of much longer recordings
-    /// and cepstral correlations for pairs of longer tracks.
+    /// and band modulation and cepstral correlations for longer tracks.
     pub timbre: f64,
     /// Pitch-class overlap, if both tracks have chroma. Strongly aligned
     /// changes in longer recordings can partially compensate for a transposition.
@@ -433,6 +446,22 @@ impl TrackFeatures {
             return brief();
         };
         let full = 0.125 * spectral + 0.5 * x.envelope_similarity(y) + 0.375 * a.similarity(b);
+        let full = match (&self.modulation, &other.modulation) {
+            (Some(left), Some(right)) => {
+                // Compare relative changes in each band. An intermittent
+                // high-frequency sound can distinguish otherwise similar
+                // spectra even when the bass carries most of the power.
+                let squared = left
+                    .iter()
+                    .zip(right)
+                    .map(|(u, v)| (u - v).powi(2))
+                    .sum::<f64>();
+                let rms = (squared / BANDS as f64).sqrt();
+                let modulation = (1.0 + 2.0 * rms).recip();
+                0.75 * full + 0.25 * modulation
+            }
+            _ => full,
+        };
         if context == 1.0 {
             return full;
         }
