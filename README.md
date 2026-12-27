@@ -47,6 +47,7 @@ profile for the task or set individual weights with `--weights`.
 target/release/sonorill --similar --limit 5 track.wav ./music
 target/release/sonorill --similar --profile arrangement --limit 5 track.wav ./music
 target/release/sonorill --similar --profile sound --limit 5 track.wav ./music
+target/release/sonorill --similar --profile discovery --limit 5 track.wav ./music
 target/release/sonorill --similar --profile style --limit 5 track.wav ./music
 target/release/sonorill --similar --weights tempo=3,timbre=1 track.wav a.wav b.wav
 ```
@@ -57,8 +58,13 @@ target/release/sonorill --similar --weights tempo=3,timbre=1 track.wav a.wav b.w
 | `arrangement` | `ARRANGEMENT` | Other arrangements with similar pitch movement and changes in level |
 | `performance` | `PERFORMANCE` | Other performances in a similar key and tempo |
 | `sound` | `SOUND` | Other pieces with similar instrumentation or production |
+| `discovery` | `DISCOVERY` | Other pieces with similar timbre, rhythm and changes in level |
 | `style` | `STYLE` | Other pieces with similar rhythm and level changes |
 | `segment` | `for_segment(&query)` | Other excerpts of the same recording |
+
+Use `discovery` to compare instrumentation, rhythmic feel and dynamics
+across keys and recording levels. The engine does not inspect tags. To
+exclude the query artist, filter your catalog before searching.
 
 For example, pass `SimilarityWeights::STYLE` as the last argument to
 `find_similar`. Profiles only change the weights. You can reuse the same
@@ -77,14 +83,14 @@ The JSON `matches` array contains up to ten results by default, ordered by
 descending `score` and then by absolute `path`. Each result includes the
 individual scores in `components`. A score closer to 1 means a closer match.
 
-| Component | Balanced | Arrangement | Performance | Sound | Style | Segment | Features compared |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `timbre` | 35 | 5 | 5 | 75 | 10 | 30 / 20 | Changes in 24 bands, seven-band power overlap, brightness, bass fraction and MFCCs |
-| `harmony` | 15 | 40 | 40 | 10 | 0 | 45 / 35 | Chroma overlap and ordered changes in pitch-class balance |
-| `tempo` | 10 | 5 | 40 | 0 | 10 | 5 / 30 | Log BPM ratio, scoring 1 at equal speed and 0 at half or double speed and beyond |
-| `rhythm` | 10 | 10 | 5 | 5 | 35 | 5 | Repeated attacks, pulse regularity, density and relative beat intervals |
-| `energy` | 10 | 5 | 5 | 5 | 5 | 10 | Overall intensity |
-| `structure` | 20 | 35 | 5 | 5 | 40 | 5 / 0 | Level contour, dynamics, contrast and complexity |
+| Component | Balanced | Arrangement | Performance | Sound | Discovery | Style | Segment | Features compared |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| `timbre` | 35 | 5 | 5 | 75 | 60 | 10 | 30 / 20 | Changes in 24 bands, seven-band power overlap, brightness, bass fraction and MFCCs |
+| `harmony` | 15 | 40 | 40 | 10 | 0 | 0 | 45 / 35 | Chroma overlap and ordered changes in pitch-class balance |
+| `tempo` | 10 | 5 | 40 | 0 | 5 | 10 | 5 / 30 | Log BPM ratio, scoring 1 at equal speed and 0 at half or double speed and beyond |
+| `rhythm` | 10 | 10 | 5 | 5 | 15 | 35 | 5 | Repeated attacks, pulse regularity, density and relative beat intervals |
+| `energy` | 10 | 5 | 5 | 5 | 0 | 5 | 10 | Overall intensity |
+| `structure` | 20 | 35 | 5 | 5 | 20 | 40 | 5 / 0 | Level contour, dynamics, contrast and complexity |
 
 The two segment weights apply to queries with fewer than 16 detected beats
 and to queries with 16 or more, respectively. Resolve the weights once per
@@ -145,6 +151,12 @@ recording goes from 32 to 64 seconds. The excerpt limit above also applies.
   still applies. MFCCs require at least 22,050 Hz, sufficient FFT resolution
   and at least two windows with energy in the measured frequency range.
 
+When both tracks have MFCCs and correlations, long-track timbre also
+compares intermittent changes in 24 bands. `report.texture.spectral_modulation`
+divides the RMS change in each band's relative amplitude by its mean plus
+0.0025. The correction is at most ±3/128 of the timbre scale. It drops out
+if a descriptor is missing or the shorter track lasts 32 seconds or less.
+
 In Rust, `report.texture.mfcc` holds means and standard deviations of 19
 coefficients. `mfcc_correlations` describes how 51 pairs of orders change
 together. `pitch_contour` summarizes pitch movement in 16 sections.
@@ -155,7 +167,8 @@ with imported statistics, clear `mfcc_correlations` too. Excerpt scoring
 still needs `spectral_change` and `spectral_edges` on both recordings.
 
 **Existing Rust code** that builds `Texture` with struct literals can add
-`mfcc_correlations: None` or use `..Texture::default()`
+`spectral_modulation: None` and, if needed, `mfcc_correlations: None`.
+Alternatively, use `..Texture::default()`
 to supply missing fields. A `Report` can still use `texture: Default::default()`.
 The CLI JSON fields are unchanged.
 
@@ -170,6 +183,24 @@ and skipping symlinks within directories. Search uses UTF-8 paths, excludes
 the query and analyzes each distinct path once per invocation. Silent and
 unreadable candidate files produce warnings on stderr. A failed query or
 missing input path stops the search.
+
+### Favor tracks with shared neighbors
+
+```sh
+target/release/sonorill --similar --profile discovery --neighbors --limit 5 track.wav ./music
+```
+
+`--neighbors` reorders the first 48 matches. For each candidate, leave it
+out and find the four closest tracks to the query and to that candidate
+within the remaining shortlist. Take the original rank starting at one,
+add one and divide by three for each shared track. Smaller values come
+first. Ties and results beyond the first 48 keep their original order.
+Even the first match can change. JSON `score` still describes the pair.
+
+Filter the library before searching. `--work-map` groups recordings before
+reranking and `--limit` applies last. Use only one of `--neighbors` and
+`--diverse`. The Rust functions `find_neighbors` and `find_neighbors_by_work`
+need at most 2,256 additional comparisons.
 
 ### Reduce repetition in a shortlist
 
@@ -386,7 +417,13 @@ piece. Analyze the full recording when you need its global key.
 For recordings over 20 seconds with four or more prominent pitch classes,
 the estimator compares each possible tonic across the recording and near
 the ending. This evidence grows to full strength at 26 seconds and applies
-equally to the major and minor candidates for each tonic.
+equally to the major and minor candidates for each tonic. The estimator
+also compares the bass with simultaneous perfect fifths to distinguish a
+tonic from a prominent dominant. This comparison draws on the entire
+recording, so its weight grows faster than the ending's between 20 and 26
+seconds. A strong concentration of fifths on one pitch reduces the influence
+of other bass notes on that candidate. The vote fades when pitched peaks
+explain little power or many windows contain five or more strong pitch classes.
 
 For **parallel keys** such as C major and C minor, the estimator may
 reconsider the mode once the tonic is established and at least four pitch
@@ -421,7 +458,9 @@ with a meaningful ending.
 The loop estimator uses separate major and minor profiles. It gives the
 tonic more weight and treats the seam as an arbitrary cut. With four or
 more prominent pitch classes, it checks whether a recurring bass note
-also has support from the root, third and fifth across the cycle. For relative
+also has support from the root, third and fifth across the cycle. Where
+peaks explain little power, simultaneous minor thirds and perfect fifths
+help distinguish a root from its fifth. For relative
 keys sharing a scale, such as C major and A minor, it also compares the
 lowest clear pitch across windows. When all seven degrees and several
 simultaneous notes are present, the bass under the supporting chords
@@ -468,6 +507,10 @@ cargo tree --frozen -e all
 
 The dependency tree should contain only Sonorill. The test suite generates its
 own signals and WAV fixtures. Cargo forbids unsafe code in all targets.
+
+[Tonic stability and cross-artist search](evaluation/tonic-artists.md)
+separates accuracy from consistency across edits and measures same-genre
+retrieval with different artists and albums.
 
 [Tonic estimation and cross-album search](evaluation/tonic-albums.md)
 compares correct tonics, full keys, stability after moving a cut and

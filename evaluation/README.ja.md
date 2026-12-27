@@ -2,7 +2,9 @@
 
 [English](README.md)
 
-最新の比較は[主音の推定と別アルバムの実音源検索](tonic-albums.ja.md)です。以前の結果は[同主調の判定と別編曲・別アルバムの検索](parallel-keys.ja.md)、[ループの正解率と切り出し位置ごとの検索精度](loop-accuracy.ja.md)、[ループの安定性](loop-stability.ja.md)、[短い区間のキー推定と異曲検索](short-excerpts.ja.md)、[短調・平行調と異曲検索](relative-keys.ja.md)、[キーの安定性と別バージョンの検索](key-stability.ja.md)にまとめました。以下は `37513e0` 時点の比較です。
+最新の比較は[主音の安定性と別アーティストの楽曲検索](tonic-artists.ja.md)です。録音の両端を変える `key_edits.py` と、アーティストとアルバムを分けて検索する `artist_search.py` の実行例もあります。長調・短調の指定がない素材には、`tonic` 列と `wav` 列を用意して `phase.py loops --tonic-only` を使えます。
+
+以前の結果は[主音の推定と別アルバムの実音源検索](tonic-albums.ja.md)、[同主調の判定と別編曲・別アルバムの検索](parallel-keys.ja.md)、[ループの正解率と切り出し位置ごとの検索精度](loop-accuracy.ja.md)、[ループの安定性](loop-stability.ja.md)、[短い区間のキー推定と異曲検索](short-excerpts.ja.md)、[短調・平行調と異曲検索](relative-keys.ja.md)、[キーの安定性と別バージョンの検索](key-stability.ja.md)にまとめました。以下は `37513e0` 時点の比較です。
 
 [GuitarSet 1.1.0](https://zenodo.org/records/3371780) のアコースティックギターのマイク録音 360 件を使い、旧版 `567ef8c` と改善後の `37513e0` を同じ採点方法で比較しました。**別演奏を探すなら `performance`、違う曲でリズムの近いものを探すなら `style`、同じ録音の別区間なら `segment`** がこのデータで有効でした。曲の好みや、楽器編成の異なる音源での精度は別途検証が必要です。
 

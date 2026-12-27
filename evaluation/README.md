@@ -2,8 +2,12 @@
 
 [日本語](README.ja.md)
 
-See [tonic estimation and cross-album search](tonic-albums.md) for the latest results.
-The preceding report covers [parallel keys, arrangements and cross-album retrieval](parallel-keys.md).
+See [tonic stability and cross-artist search](tonic-artists.md) for the latest
+results and examples using `key_edits.py` and `artist_search.py`. For a
+sample library with tonic tags and no reference mode, use
+`phase.py loops --tonic-only` with `tonic` and `wav` columns.
+The preceding reports cover [tonic estimation and cross-album search](tonic-albums.md)
+and [parallel keys, arrangements and cross-album retrieval](parallel-keys.md).
 Earlier reports measure [loop accuracy and search by excerpt position](loop-accuracy.md).
 The [loop stability comparison](loop-stability.md) introduced the complete-cycle key estimator.
 The [short excerpts and retrieval across works](short-excerpts.md) report includes held-out players and works.
