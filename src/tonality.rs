@@ -167,11 +167,12 @@ impl Evidence<'_> {
             if bass == 0.0 || all == 0.0 {
                 return [0.0; 12];
             }
+            let pairs = self.signal.partial.loop_support();
             return std::array::from_fn(|i| {
                 let note = |n: usize| self.signal.roots[(i + n) % 12];
                 let triad = (2.0 * note(0) + note(3) + note(4) + note(7)) / (4.0 * all);
                 let support = (triad * self.signal.bass[i] / bass).sqrt();
-                (0.25 * (support - 1.0 / 12.0)).min(0.0625)
+                (0.25 * (support - 1.0 / 12.0)).min(0.0625) + pairs[i]
             });
         }
 
@@ -182,9 +183,11 @@ impl Evidence<'_> {
         if context == 0.0 || tail == 0.0 {
             return [0.0; 12];
         }
+        let progression = self.signal.progression_support();
         std::array::from_fn(|i| {
             let prominence = 0.5 * (self.signal.ending[i] / tail + chroma[i]);
-            context * (0.375 * (prominence - 1.0 / 12.0)).min(0.1)
+            let closing = (0.375 * (prominence - 1.0 / 12.0)).min(0.1);
+            context * (closing + progression[i])
         })
     }
 
@@ -277,6 +280,30 @@ pub(crate) struct ChromaAccumulator {
 }
 
 impl ChromaAccumulator {
+    // A prominent bass note may itself be the dominant. Compare its share
+    // in the bass with the share of fifths actually built on that pitch.
+    // IV and V in the bass support a key, a flat second opposes both modes.
+    fn progression_support(&self) -> [f64; 12] {
+        let roots = self.roots.iter().sum::<f64>();
+        let low = self.bass.iter().sum::<f64>();
+        let fifths = self.partial.fifths.iter().sum::<f64>();
+        let clarity = self.partial.progression_clarity();
+        if roots == 0.0 || low == 0.0 || fifths == 0.0 || clarity == 0.0 {
+            return [0.0; 12];
+        }
+        // A few incidental pairs in a mostly single-note line carry little weight.
+        let strength = fifths / (fifths + 0.08 * self.partial.pitched);
+        std::array::from_fn(|i| {
+            let root = |n: usize| self.roots[(i + n) % 12] / roots;
+            let bass = |n: usize| self.bass[(i + n) % 12] / low;
+            // Fade out if either pitch has less than 1/16 of the root evidence.
+            let support = (16.0 * root(0).min(root(7))).min(1.0);
+            let pairs = self.partial.fifths[i] / fifths;
+            let contrast = pairs - bass(0) + bass(5) + bass(7) - 2.0 * bass(1);
+            clarity * strength * support * (0.5 * contrast).clamp(-0.09375, 0.09375)
+        })
+    }
+
     pub(crate) fn add_window(&mut self, power: &[f64], bin_hz: f64, dense: bool) -> [f64; 12] {
         let total: f64 = power.iter().sum();
         if total == 0.0 {
@@ -416,6 +443,7 @@ impl ChromaAccumulator {
             self.ending[i] = mix(self.ending[i], dense.ending[i]);
             self.bass[i] = mix(self.bass[i], dense.bass[i]);
             self.partial.pairs[i] = mix(self.partial.pairs[i], dense.partial.pairs[i]);
+            self.partial.fifths[i] = mix(self.partial.fifths[i], dense.partial.fifths[i]);
         }
         for (a, b) in self
             .partial
@@ -504,6 +532,7 @@ impl ChromaAccumulator {
 #[derive(Default)]
 struct PartialChords {
     pairs: [f64; 12],
+    fifths: [f64; 12],
     amplitude: f64,
     pitched: f64,
     cardinality: [f64; 13],
@@ -520,10 +549,55 @@ impl PartialChords {
         for (i, pair) in self.pairs.iter_mut().enumerate() {
             // Geometric means require both notes of a minor third or a
             // perfect fifth, while tolerating different instrument levels.
-            let interval = |n: usize| (a[i] * a[(i + n) % 12]).sqrt();
-            *pair += weight * (interval(3) + interval(7));
+            let third = a[i] * a[(i + 3) % 12];
+            let fifth = a[i] * a[(i + 7) % 12];
+            self.fifths[i] += weight * fifth;
+            *pair += weight * (third.sqrt() + fifth.sqrt());
         }
         self.amplitude += weight * a.iter().sum::<f64>();
+    }
+
+    // Shrink the vote when a few pairs stand out in a largely monophonic signal.
+    fn pair_mass(&self) -> f64 {
+        self.pairs.iter().sum::<f64>() + 0.2 * self.amplitude
+    }
+
+    fn coverage(&self) -> f64 {
+        let total = self.cardinality.iter().sum::<f64>();
+        if total == 0.0 {
+            return 0.0;
+        }
+        (self.pitched / total).min(1.0)
+    }
+
+    // Incidental pairs are common in a crowded mix. Discount the share
+    // of power explained by peaks by the fraction of windows with at
+    // least five prominent notes. Fade in between 3/8 and 1/2.
+    fn progression_clarity(&self) -> f64 {
+        let total = self.cardinality.iter().sum::<f64>();
+        if total == 0.0 {
+            return 0.0;
+        }
+        let crowded = self.cardinality[5..].iter().sum::<f64>() / total;
+        (8.0 * self.coverage() * (1.0 - crowded) - 3.0).clamp(0.0, 1.0)
+    }
+
+    fn loop_support(&self) -> [f64; 12] {
+        let mass = self.pair_mass();
+        if mass == 0.0 {
+            return [0.0; 12];
+        }
+        // Where peaks explain little of the power, check which notes
+        // actually sounded together. Fade out from 25% to 50% coverage.
+        let diffuse = (2.0 - 4.0 * self.coverage()).clamp(0.0, 1.0);
+        std::array::from_fn(|i| {
+            let pair = |n: usize| self.pairs[(i + n) % 12] / mass;
+            // For C, pairs rooted on C support the tonic, while pairs
+            // on F may explain C as their fifth. Give half the vote to
+            // G over E, the two possible dominants in C major / A minor.
+            let contrast = pair(0) - pair(5) + 0.5 * (pair(7) - pair(4));
+            diffuse * (0.5 * contrast).clamp(-0.0625, 0.0625)
+        })
     }
 
     fn refine(&self, major: &mut [f64; 12], minor: &mut [f64; 12], seconds: f64) {
@@ -541,10 +615,8 @@ impl PartialChords {
         // Where peaks account for little power, missing chord tones
         // are weak counter-evidence. A smooth penalty reaches one at
         // half coverage and falls to 1/16 at three quarters.
-        let coverage = (self.pitched / total).min(1.0);
-        let missing = (2.0 * (1.0 - coverage)).powi(4);
-        // Shrink the effect of isolated pairs in mostly monophonic audio.
-        let mass = self.pairs.iter().sum::<f64>() + 0.2 * self.amplitude;
+        let missing = (2.0 * (1.0 - self.coverage())).powi(4);
+        let mass = self.pair_mass();
         for (i, score) in major.iter_mut().enumerate() {
             let j = (i + 9) % 12;
             // For C major / A minor, contrast pairs starting on E and G
@@ -710,6 +782,164 @@ mod tests {
     use super::*;
 
     #[test]
+    fn low_notes_or_sounded_pairs_can_disambiguate_a_dominant() {
+        // F and F# have the same weight. The compressed profile alone
+        // favors G over C in both examples.
+        for (profile, second, fifth) in [
+            (KeyProfile::Recording, 6.0, 8.0),
+            (KeyProfile::Loop, 3.0, 6.0),
+        ] {
+            let roots = [6., 0., second, 0., 4., 1., 1., fifth, 0., 3., 0., 3.];
+            let total = roots.iter().sum::<f64>();
+            let chroma = roots.map(|v| v / total);
+            let mut signal = ChromaAccumulator {
+                roots,
+                ending: roots,
+                ..Default::default()
+            };
+            let bass = [2., 0., 1., 0., 0., 2., 0., 5., 0., 0., 0., 0.];
+            if profile == KeyProfile::Loop {
+                signal.bass = bass;
+            }
+            let key = |signal: &ChromaAccumulator| {
+                let evidence = Evidence {
+                    signal,
+                    seconds: 30.0,
+                    profile,
+                };
+                estimate_key(&chroma, Some(evidence)).unwrap().0
+            };
+            assert_eq!(key(&signal).tonic, "G");
+            if profile == KeyProfile::Recording {
+                signal.bass = bass;
+            }
+            let mut pair = [0.0; 12];
+            let level = if profile == KeyProfile::Loop {
+                0.125
+            } else {
+                0.375
+            };
+            pair[0] = level;
+            pair[7] = level;
+            signal.partial.add(pair, 1.0);
+            assert_eq!(
+                key(&signal),
+                Key {
+                    tonic: "C",
+                    mode: Mode::Major
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn bass_progressions_require_a_supported_open_fifth_in_every_key() {
+        for i in 0..12 {
+            let mut signal = ChromaAccumulator::default();
+            let pitch = |n: usize| (i + n) % 12;
+            signal.roots[i] = 4.0;
+            signal.roots[pitch(4)] = 26.0;
+            signal.roots[pitch(7)] = 2.0;
+            assert_eq!(signal.progression_support(), [0.0; 12]);
+
+            signal.bass[pitch(5)] = 1.0;
+            signal.bass[pitch(7)] = 1.0;
+            let vote = |s: &ChromaAccumulator| s.progression_support()[i];
+            let mut note = [0.0; 12];
+            note[i] = 0.5;
+            signal.partial.add(note, 1.0);
+            note.swap(i, pitch(7));
+            signal.partial.add(note, 1.0);
+            assert_eq!(vote(&signal), 0.0);
+            note[i] = 0.5;
+            signal.partial.add(note, 1.0);
+            let maximum = vote(&signal);
+            assert!((maximum - (0.5 / (0.5 + 0.16)) * 0.09375).abs() < 1e-14);
+            // The evidence is relative to each distribution, independent
+            // of level. Move mass from the fifth to the third.
+            signal.bass = signal.bass.map(|x| 8.0 * x);
+            signal.roots[pitch(7)] = 1.0;
+            signal.roots[pitch(4)] = 27.0;
+            assert_eq!(vote(&signal), maximum / 2.0);
+            signal.roots[pitch(7)] = 0.0;
+            assert_eq!(vote(&signal), 0.0);
+            signal.roots[pitch(7)] = 4.0;
+            signal.bass = [0.0; 12];
+            signal.bass[pitch(1)] = 1.0;
+            assert!(vote(&signal) < 0.0);
+            signal.bass = [0.0; 12];
+            signal.bass[i] = 1.0;
+            assert_eq!(vote(&signal), 0.0);
+            // The same bass note without its own fifth loses support.
+            signal.partial.fifths.swap(i, pitch(5));
+            assert_eq!(vote(&signal), -maximum);
+        }
+    }
+
+    #[test]
+    fn progression_fades_out_when_pitched_peaks_explain_too_little_power() {
+        let vote = |coverage: f64| {
+            let mut signal = ChromaAccumulator {
+                roots: [1.0; 12],
+                ..Default::default()
+            };
+            signal.bass[7] = 1.0;
+            let mut pair = [0.0; 12];
+            pair[0] = coverage / 2.0;
+            pair[7] = coverage / 2.0;
+            signal.partial.add(pair, 1.0);
+            signal.progression_support()[0]
+        };
+        assert_eq!(vote(0.0), 0.0);
+        assert_eq!(vote(0.375), 0.0);
+        let full = vote(1.0);
+        assert!(full > 0.0);
+        assert!((vote(0.4375) - 0.5 * full).abs() < 1e-14);
+        assert!((vote(0.5) - full).abs() < 1e-14);
+
+        let mut window = [0.0; 12];
+        window[..4].fill(0.125);
+        let mut chords = PartialChords::default();
+        chords.add(window, 7.0);
+        assert_eq!(chords.progression_clarity(), 1.0);
+        // Add an equally strong window with five pitch classes.
+        window[3..5].fill(0.0625);
+        chords.add(window, 1.0);
+        assert_eq!(chords.progression_clarity(), 0.5);
+        chords.add(window, 8.0);
+        assert_eq!(chords.progression_clarity(), 0.0);
+    }
+
+    #[test]
+    fn progression_support_fades_in_only_for_long_recordings() {
+        let mut signal = ChromaAccumulator {
+            roots: [1.0; 12],
+            ending: [1.0; 12],
+            ..Default::default()
+        };
+        signal.bass[5] = 1.0;
+        let mut pair = [0.0; 12];
+        pair[0] = 0.375;
+        pair[7] = 0.375;
+        signal.partial.add(pair, 1.0);
+        let vote = |profile, seconds| {
+            Evidence {
+                signal: &signal,
+                seconds,
+                profile,
+            }
+            .tonic_support(&[1.0 / 12.0; 12])[0]
+        };
+        use KeyProfile::{Loop, Recording};
+        assert_eq!(vote(Recording, 20.0), 0.0);
+        let full = vote(Recording, 26.0);
+        assert!(full > 0.0);
+        assert_eq!(vote(Recording, 23.0), 0.5 * full);
+        assert_eq!(vote(Recording, 60.0), full);
+        assert_eq!(vote(Loop, 60.0), vote(Loop, 6.0));
+    }
+
+    #[test]
     fn a_late_tonic_votes_gradually_and_only_for_recordings() {
         let mut chroma = [0.0; 12];
         chroma[0] = 0.5;
@@ -736,6 +966,30 @@ mod tests {
         assert_eq!(votes(&signal, 23.0, Recording), full.map(|v| v / 2.0));
         signal.ending[7] = 16.0;
         assert_eq!(votes(&signal, 120.0, Recording), full);
+    }
+
+    #[test]
+    fn loop_pairs_distinguish_a_root_from_its_fifth_at_low_coverage() {
+        assert_eq!(PartialChords::default().loop_support(), [0.0; 12]);
+        for i in 0..12 {
+            let pitch = |n: usize| (i + n) % 12;
+            let mut signal = PartialChords::default();
+            let mut folded = [0.0; 12];
+            folded[i] = 0.125;
+            folded[pitch(7)] = 0.125;
+            signal.add(folded, 2.0);
+            let full = signal.loop_support();
+            assert_eq!(full[i], 0.0625);
+            assert_eq!(full[pitch(7)], -0.0625);
+            // Same pair in a clearer signal. Leave the decision to the
+            // existing profiles when peaks cover half the window power.
+            let mut clearer = PartialChords::default();
+            clearer.add(folded.map(|x| 1.5 * x), 1.0);
+            assert_eq!(clearer.loop_support(), full.map(|x| 0.5 * x));
+            let mut clear = PartialChords::default();
+            clear.add(folded.map(|x| 2.0 * x), 1.0);
+            assert_eq!(clear.loop_support(), [0.0; 12]);
+        }
     }
 
     #[test]
