@@ -183,11 +183,15 @@ impl Evidence<'_> {
         if context == 0.0 || tail == 0.0 {
             return [0.0; 12];
         }
+        // Pairs draw on the whole recording and are less tied to a
+        // particular cut than the ending. Give this vote more of its
+        // weight early in the same fade, keeping both endpoints fixed.
+        let weight = context.sqrt();
         let progression = self.signal.progression_support();
         std::array::from_fn(|i| {
             let prominence = 0.5 * (self.signal.ending[i] / tail + chroma[i]);
             let closing = (0.375 * (prominence - 1.0 / 12.0)).min(0.1);
-            context * (closing + progression[i])
+            context * closing + weight * progression[i]
         })
     }
 
@@ -299,7 +303,11 @@ impl ChromaAccumulator {
             // Fade out if either pitch has less than 1/16 of the root evidence.
             let support = (16.0 * root(0).min(root(7))).min(1.0);
             let pairs = self.partial.fifths[i] / fifths;
-            let contrast = pairs - bass(0) + bass(5) + bass(7) - 2.0 * bass(1);
+            // Other bass notes are indirect evidence. Once a candidate
+            // accounts for more than an even share of the fifths, let
+            // the direct comparison with its own bass carry more weight.
+            let indirect = (1.0 - 2.0 * (pairs - 1.0 / 12.0)).clamp(0.0, 1.0);
+            let contrast = pairs - bass(0) + indirect * (bass(5) + bass(7) - 2.0 * bass(1));
             clarity * strength * support * (0.5 * contrast).clamp(-0.09375, 0.09375)
         })
     }
@@ -866,13 +874,45 @@ mod tests {
             signal.roots[pitch(7)] = 4.0;
             signal.bass = [0.0; 12];
             signal.bass[pitch(1)] = 1.0;
-            assert!(vote(&signal) < 0.0);
+            // Every fifth is built on this pitch. An unrelated bass
+            // note a semitone away should not reverse that evidence.
+            assert_eq!(vote(&signal), maximum);
             signal.bass = [0.0; 12];
             signal.bass[i] = 1.0;
             assert_eq!(vote(&signal), 0.0);
             // The same bass note without its own fifth loses support.
             signal.partial.fifths.swap(i, pitch(5));
             assert_eq!(vote(&signal), -maximum);
+        }
+    }
+
+    #[test]
+    fn a_concentrated_fifth_softens_both_signs_of_indirect_bass_evidence() {
+        for i in 0..12 {
+            let vote = |share: f64, offset: usize| {
+                let mut signal = ChromaAccumulator {
+                    roots: [1.0; 12],
+                    ..Default::default()
+                };
+                for (root, weight) in [(i, share), ((i + 2) % 12, 1.0 - share)] {
+                    let mut pair = [0.0; 12];
+                    pair[root] = 0.5;
+                    pair[(root + 7) % 12] = 0.5;
+                    signal.partial.add(pair, weight);
+                }
+                // Match its own bass share to isolate the indirect vote.
+                signal.bass[i] = share;
+                signal.bass[(i + offset) % 12] = 0.0625;
+                signal.bass[(i + 4) % 12] = 1.0 - share - 0.0625;
+                signal.progression_support()[i]
+            };
+            for offset in [1, 5, 7] {
+                let full = vote(1.0 / 12.0, offset);
+                assert!(if offset == 1 { full < 0.0 } else { full > 0.0 });
+                assert!((vote(0.0, offset) - full).abs() < 1e-14);
+                assert!((vote(1.0 / 3.0, offset) - full / 2.0).abs() < 1e-14);
+                assert!(vote(0.75, offset).abs() < 1e-14);
+            }
         }
     }
 
@@ -934,7 +974,8 @@ mod tests {
         assert_eq!(vote(Recording, 20.0), 0.0);
         let full = vote(Recording, 26.0);
         assert!(full > 0.0);
-        assert_eq!(vote(Recording, 23.0), 0.5 * full);
+        assert_eq!(vote(Recording, 21.5), 0.5 * full);
+        assert_eq!(vote(Recording, 23.0), 0.5_f64.sqrt() * full);
         assert_eq!(vote(Recording, 60.0), full);
         assert_eq!(vote(Loop, 60.0), vote(Loop, 6.0));
     }
