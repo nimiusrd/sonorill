@@ -443,6 +443,144 @@ fn discovery_requires_both_average_and_intermittent_band_motion_for_a_boost() {
     }
 }
 
+// A fixed performance with independently adjustable pulse strength.
+// No recording identifiers or waveform samples enter the ranking.
+fn edition(strength: f64) -> Report {
+    let mut report = analyze(&tone(440.0));
+    report.frames = 180 * u64::from(report.sample_rate);
+    report.rhythm.bpm = Some(120.0);
+    report.rhythm.beat_frames = (0..360)
+        .map(|i| i * u64::from(report.sample_rate) / 2)
+        .collect();
+    report.metrics.rhythm = strength;
+    report.metrics.density = strength;
+    report.metrics.contrast = 0.5;
+    report.metrics.level_contour = std::array::from_fn(|i| if i % 2 == 0 { 1.0 } else { 0.5 });
+    report.texture.onset_correlation = None;
+    report.texture.spectral_change = Some([0.02; 24]);
+    report.texture.spectral_modulation = Some([0.25; 24]);
+    report.tonality.chroma = [0.0; 12];
+    report.tonality.chroma[0] = 1.0;
+    report
+}
+
+#[test]
+fn discovery_recognizes_aligned_editions_without_stacking_bonuses() {
+    let query = edition(1.0).features().unwrap();
+    let mut other = edition(0.0);
+    let version = other.features().unwrap();
+    other.tonality.chroma.rotate_left(1);
+    let unrelated = other.features().unwrap();
+    other.metrics.rhythm = 0.5;
+    other.metrics.density = 0.5;
+    let closer_pulse = other.features().unwrap();
+    let raw = |b| {
+        query
+            .similarity(b, SimilarityWeights::DISCOVERY)
+            .unwrap()
+            .score
+    };
+    let score = |b| query.discovery_score(b).unwrap();
+
+    assert_eq!(raw(&version), raw(&unrelated));
+    assert!(raw(&version) < raw(&closer_pulse));
+    assert!(score(&version) > score(&closer_pulse));
+    let gap = 1.0 - raw(&version);
+    assert!((score(&version) - raw(&version) - 0.75 * gap).abs() < 1e-12);
+    assert!((score(&unrelated) - raw(&unrelated) - 0.25 * gap).abs() < 1e-12);
+    assert_eq!(version.discovery_score(&query), Some(score(&version)));
+    assert_eq!(score(&query), raw(&query));
+}
+
+#[test]
+fn discovery_requires_pitch_contrast_level_motion_and_observed_beats() {
+    let query = edition(1.0).features().unwrap();
+    let mut candidate = edition(0.0);
+    // Disable the separate timbre bonus to isolate version evidence.
+    candidate.texture.spectral_modulation = None;
+    let gain = |r: &Report| -penalty(query, r.features().unwrap());
+    assert!(gain(&candidate) > 0.04);
+    let chroma = candidate.tonality.chroma;
+    for flat in [[0.0; 12], [1.0 / 12.0; 12]] {
+        candidate.tonality.chroma = flat;
+        assert_eq!(gain(&candidate), 0.0);
+    }
+    candidate.tonality.chroma = chroma;
+    let levels = candidate.metrics.level_contour;
+    candidate.metrics.level_contour.reverse();
+    assert_eq!(gain(&candidate), 0.0);
+    candidate.metrics.level_contour.fill(1.0);
+    assert_eq!(gain(&candidate), 0.0);
+    candidate.metrics.level_contour = levels;
+    candidate.rhythm.bpm = None;
+    assert_eq!(gain(&candidate), 0.0);
+    candidate.rhythm.bpm = Some(125.0);
+    assert_eq!(gain(&candidate), 0.0);
+    candidate.rhythm.bpm = Some(120.0);
+    candidate.rhythm.beat_frames.truncate(352);
+    assert_eq!(gain(&candidate), 0.0);
+    candidate.rhythm.beat_frames.clear();
+    assert_eq!(gain(&candidate), 0.0);
+}
+
+#[test]
+fn discovery_caps_version_credit_and_rejects_shared_tiny_fluctuations() {
+    let mut a = edition(1.0);
+    let mut b = edition(0.0);
+    // Force distinct timbres so the absolute cap binds before the gap to 1.0.
+    a.spectrum.band_power.fill(0.0);
+    a.spectrum.band_power[1] = 1.0;
+    b.spectrum.band_power.fill(0.0);
+    b.spectrum.band_power[3] = 1.0;
+    b.texture.mfcc = None;
+    b.texture.spectral_change = None;
+    let gain = |a: &Report, b: &Report| -penalty(a.features().unwrap(), b.features().unwrap());
+    assert!((gain(&a, &b) - 0.12).abs() < 1e-12);
+    assert_eq!(gain(&a, &b), gain(&b, &a));
+
+    // A tiny common ripple would have perfect normalized correlation.
+    let levels = a.metrics.level_contour;
+    for track in [&mut a, &mut b] {
+        track.metrics.level_contour = levels.map(|x| 0.5 + 0.001 * x);
+    }
+    assert_eq!(gain(&a, &b), 0.0);
+    for track in [&mut a, &mut b] {
+        track.metrics.level_contour = levels;
+        track.tonality.chroma.fill(1.0 / 12.0);
+        track.tonality.chroma[0] += 0.001;
+        track.tonality.chroma[1] -= 0.001;
+    }
+    assert_eq!(gain(&a, &b), 0.0);
+}
+
+#[test]
+fn discovery_version_evidence_fades_on_both_sides_of_a_duration_match() {
+    let mut a = edition(1.0);
+    let mut b = edition(0.0);
+    b.texture.spectral_change = None;
+    for seconds in [180, 122, 121, 120, 119] {
+        let frames = seconds * u64::from(a.sample_rate);
+        a.frames = frames;
+        b.frames = frames;
+        a.rhythm.beat_frames.retain(|&n| n < frames);
+        b.rhythm.beat_frames.retain(|&n| n < frames);
+        let query = a.features().unwrap();
+        for gap in [0, 250, 500, 750, 1000, 1250] {
+            b.frames = frames + gap * u64::from(b.sample_rate) / 1000;
+            let other = b.features().unwrap();
+            let score = query
+                .similarity(&other, SimilarityWeights::DISCOVERY)
+                .unwrap()
+                .score;
+            let span = ((seconds as f64 - 120.0) / 2.0).clamp(0.0, 1.0);
+            let timing = (2.0 - gap as f64 / 500.0).clamp(0.0, 1.0);
+            let expected = (0.75 * (1.0 - score)).min(0.12) * span * timing;
+            assert!((penalty(query, other) + expected).abs() < 1e-12);
+            assert_eq!(penalty(query, other), penalty(other, query));
+        }
+    }
+}
+
 #[test]
 fn discovery_adjustment_varies_continuously_with_duration_for_fixed_features() {
     let mut report = analyze(&tone(440.0));

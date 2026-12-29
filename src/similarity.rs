@@ -503,7 +503,15 @@ impl TrackFeatures {
     /// to 0.04 if both mean spectral change and band modulation agree.
     /// The boost fades in over the next eight and four seconds respectively
     /// and can close at most a quarter of the gap to a perfect score.
-    /// Missing change or modulation measurements disable it.
+    /// Missing change or modulation measurements disable this timbre boost.
+    ///
+    /// Two tracks over two minutes and less than one second apart in
+    /// length can also match as alternate versions. This requires close
+    /// tempos, similar beat coverage and structure, and agreement in both
+    /// the centered chroma profiles and the changes in section levels.
+    /// The larger boost wins. Version evidence can add up to 0.12 and
+    /// close at most three quarters of the gap to 1.0. Missing tempo,
+    /// sparse beats or a flat pitch or level profile disable this boost.
     ///
     /// The result is directional. Score all candidates before taking the
     /// best matches. [Self::similarity] and [find_similar] remain symmetric
@@ -528,7 +536,9 @@ impl TrackFeatures {
     pub fn discovery_score(&self, candidate: &Self) -> Option<f64> {
         let comparison = self.similarity(candidate, SimilarityWeights::DISCOVERY)?;
         if candidate.duration >= MINUTE {
-            return Some(comparison.score + self.long_track_bonus(candidate, &comparison));
+            let sound = self.long_track_bonus(candidate, &comparison);
+            let version = self.version_bonus(candidate, &comparison);
+            return Some(comparison.score + sound.max(version));
         }
         if self.duration <= MINUTE {
             return Some(comparison.score);
@@ -537,6 +547,57 @@ impl TrackFeatures {
         let penalty = duration_penalty(&comparison, self.duration, candidate.duration, motion);
         let adjusted = self.long_query_penalty(candidate, &comparison, motion, penalty);
         Some((comparison.score - adjusted).max(0.0))
+    }
+
+    // Treat matching editions as independent evidence. A different mix can
+    // change the spectrum and the RMS-to-peak ratio without changing the piece.
+    fn version_bonus(&self, other: &Self, comparison: &Similarity) -> f64 {
+        let shorter = self.duration.min(other.duration);
+        let gap = (self.duration - other.duration).abs();
+        if shorter <= 2.0 * MINUTE || gap >= 1.0 || comparison.structure <= 0.875 {
+            return 0.0;
+        }
+        let Some(tempo) = comparison.tempo else {
+            return 0.0;
+        };
+        let (Some(a), Some(b)) = (&self.chroma, &other.chroma) else {
+            return 0.0;
+        };
+        // A small tempo discrepancy matters more over a long performance.
+        // Also compare how much of each recording the detected beats cover.
+        let left = self.beat_seconds();
+        let right = other.beat_seconds();
+        let coverage = (left / self.duration).min(right / other.duration);
+        let drift = (2.0 * gap)
+            .max(shorter * (1.0 - tempo))
+            .max(0.5 * (left - right).abs());
+        if drift >= 2.0 || coverage <= 0.5 {
+            return 0.0;
+        }
+
+        // Remove the uniform chroma component. Compare signed changes
+        // between consecutive sections, so a shared loud baseline cannot win.
+        let mean_a = a.iter().sum::<f64>() / a.len() as f64;
+        let mean_b = b.iter().sum::<f64>() / b.len() as f64;
+        let pitch = profile_agreement(a.iter().zip(b).map(|(x, y)| (x - mean_a, y - mean_b)));
+        let movement = profile_agreement(
+            self.metrics
+                .level_contour
+                .windows(2)
+                .zip(other.metrics.level_contour.windows(2))
+                .map(|(x, y)| (x[1] - x[0], y[1] - y[0])),
+        );
+        let pattern = ((pitch * movement - 0.375) / 0.125).clamp(0.0, 1.0);
+        let structure = ((comparison.structure - 0.875) / 0.0625).min(1.0);
+        let span = ((shorter - 2.0 * MINUTE) / 2.0).min(1.0);
+        let timing = (2.0 - drift).min(1.0) * ((coverage - 0.5) * 4.0).min(1.0);
+        let headroom = MAX_VERSION_BONUS.min(0.75 * (1.0 - comparison.score));
+        headroom * span * timing * structure * pattern
+    }
+
+    fn beat_seconds(&self) -> f64 {
+        self.bpm
+            .map_or(0.0, |bpm| self.beat_count as f64 * 60.0 / bpm)
     }
 
     // Compare two kinds of motion in the same bands. The mean absolute
@@ -574,7 +635,7 @@ impl TrackFeatures {
         // Fade in on both duration boundaries. Preserve the separation of near-perfect matches.
         let span =
             long_query_weight(self.duration) * ((candidate.duration - MINUTE) / 4.0).min(1.0);
-        let headroom = MAX_ADJUSTMENT.min(0.25 * (1.0 - comparison.score));
+        let headroom = MAX_DURATION_ADJUSTMENT.min(0.25 * (1.0 - comparison.score));
         headroom * span * support
     }
 
@@ -637,7 +698,7 @@ impl TrackFeatures {
         let weight = phase * brief * taper * (1.0 - aligned) * risk * pulse_gap;
         // Spend the remaining budget once, even if several cues agree.
         let weight = weight.max(phase * pulse_gap * extra);
-        adjusted + (MAX_ADJUSTMENT - adjusted) * weight
+        adjusted + (MAX_DURATION_ADJUSTMENT - adjusted) * weight
     }
 
     // Short excerpts get a light MFCC weight in timbre(). Cross-check
@@ -752,14 +813,26 @@ impl TrackFeatures {
 }
 
 const MINUTE: f64 = 60.0;
-const MAX_ADJUSTMENT: f64 = 0.04;
+const MAX_DURATION_ADJUSTMENT: f64 = 0.04;
+const MAX_VERSION_BONUS: f64 = 0.12;
+
+// Twice the dot product divided by the combined energy. The floor keeps
+// tiny fluctuations around a constant profile from looking like a match.
+fn profile_agreement(pairs: impl Iterator<Item = (f64, f64)>) -> f64 {
+    let (mut dot, mut power) = (0.0, 0.0);
+    for (x, y) in pairs {
+        dot += x * y;
+        power += x * x + y * y;
+    }
+    (2.0 * dot / power.max(1.0 / 128.0)).clamp(0.0, 1.0)
+}
 
 fn long_query_weight(seconds: f64) -> f64 {
     ((seconds - 2.0 * MINUTE) / 8.0).clamp(0.0, 1.0)
 }
 
 fn base_penalty(candidate_seconds: f64) -> f64 {
-    MAX_ADJUSTMENT * (1.0 - candidate_seconds / MINUTE)
+    MAX_DURATION_ADJUSTMENT * (1.0 - candidate_seconds / MINUTE)
 }
 
 fn rhythm_gap(rhythm: f64) -> f64 {
@@ -806,7 +879,7 @@ fn duration_penalty(
                 .max(0.0)
                 .powi(2);
         let weight = late * brief * clip_mismatch(comparison, motion);
-        penalty += (MAX_ADJUSTMENT - penalty) * weight;
+        penalty += (MAX_DURATION_ADJUSTMENT - penalty) * weight;
     }
     penalty
 }

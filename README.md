@@ -355,14 +355,27 @@ envelope check. Both rules require measured band modulation and spare
 close rhythm matches. They share the 0.04 cap.
 
 When the query exceeds two minutes and the candidate exceeds one minute,
-the method can add up to 0.04. It looks for similar timbre and RMS-to-peak
+the timbre adjustment can add up to 0.04. It looks for similar timbre and RMS-to-peak
 ratios, then checks both average spectral change and intermittent attacks
 across 24 bands. Uniform gain leaves the ratio unchanged. Missing spectral
 change or modulation on either track disables the boost.
 
 The boost fades in from 120 to 128 seconds for the query and from 60 to
 64 seconds for the candidate. It closes at most a quarter of the gap to
-1.0, so a score of 0.96 can rise to at most 0.97.
+1.0, so this adjustment alone can raise a score of 0.96 to at most 0.97.
+
+Different mixes of the same performance can have different timbres. When
+both tracks exceed two minutes and differ in length by less than one
+second, the method also checks for matching versions. The tempos, beat
+coverage and structure must agree. It compares the relative strengths of
+the 12 pitch classes and how the level rises and falls across 16 sections.
+A flat profile, missing tempo or too few observed beats disables this
+adjustment. No key label or track metadata is required.
+
+The larger of the two boosts wins. The version boost fades in as the
+shorter track goes from 120 to 122 seconds. It can add at most 0.12 and
+close at most three quarters of the gap to 1.0. For example, a score of
+0.96 can rise to at most 0.99.
 
 This Rust method is directional. Apply it to **every** candidate before
 selecting the top results. The CLI, `find_similar` and `TrackFeatures::similarity`
@@ -381,20 +394,19 @@ Of 112 eligible queries, 33 returned a match, up from 31. Across all
 queries lasting 60 to under 120 seconds, all 145 previously matching
 pairs kept or improved their rank.
 
-Compared with `5ae494c`, all scores stayed the same for queries up to
-120 seconds or candidates up to 60 seconds. Across 7,256 queries lasting
-at least two minutes, clips under 30 seconds took 650 top-five slots,
-down from 868. No clip under a minute moved up.
+We compared the version adjustment with `a473e18` on the same catalog.
+For 71 same-album pairs differing only by a subtitle, each track served
+as the query once. The other version appeared in the top five for 69 of
+142 queries, up from 20. No previous hit was lost. On the 27 pairs set
+aside before tuning, hits rose from 13 to 25 of 54. All 49 gains came
+from two albums. Tags defined evaluation groups only. These checks do
+not establish how the ranking will perform on other catalogs or how
+listeners will judge the results.
 
-Of 7,164 queries with another title on the same album, 2,511 returned one
-in the top five, up from 2,116. There were 492 gains and 97 losses.
-Among 1,840 eligible queries from 159 albums held out of tuning, hits rose
-from 528 to 630. A separate check of same-album pairs differing only by
-a subtitle fell from 28 to 20 hits out of 142 queries.
-
-Tags served only to evaluate results and split the queries. Both groups
-searched the same catalog. Results on other catalogs and listener
-preferences may differ.
+For queries of at least two minutes, another title from the same album
+appeared in the top five for 2,524 of 7,164 eligible queries, up from
+2,511. Clips under 30 seconds still occupied 650 of 36,280 slots. All
+scores for queries or candidates up to 120 seconds stayed unchanged.
 
 The [catalog example](examples/catalog.rs) reuses the same features for two searches.
 
