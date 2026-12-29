@@ -370,7 +370,81 @@ fn discovery_limits_fragments_shorter_than_both_twelve_seconds_and_a_section() {
 }
 
 #[test]
-fn discovery_penalty_varies_continuously_with_duration_for_fixed_features() {
+fn discovery_can_promote_a_longer_recording_with_a_similar_dynamic_profile() {
+    let mut report = analyze(&tone(440.0));
+    report.rhythm = sonorill::Rhythm::default();
+    report.texture.onset_correlation = None;
+    report.metrics.contrast = 0.0;
+    report.texture.spectral_change = Some([0.02; 24]);
+    report.texture.spectral_modulation = Some([0.25; 24]);
+    let mut track = |seconds: u64, peak: f32, sustain: f64, rhythm| {
+        report.frames = seconds * u64::from(report.sample_rate);
+        report.peak = peak;
+        report.rms = sustain * f64::from(peak);
+        report.metrics.rhythm = rhythm;
+        report.metrics.density = rhythm;
+        report.features().unwrap()
+    };
+    let query = track(128, 1.0, 0.25, 1.0);
+    let candidate = track(64, 1.0, 0.25, 0.76);
+    let closer_pulse = track(64, 1.0, 0.40, 0.80);
+    let raw = |b| {
+        query
+            .similarity(b, SimilarityWeights::DISCOVERY)
+            .unwrap()
+            .score
+    };
+    let score = |b| query.discovery_score(b).unwrap();
+    assert!(raw(&closer_pulse) > raw(&candidate));
+    assert!(score(&closer_pulse) < score(&candidate));
+    assert_eq!(score(&closer_pulse), raw(&closer_pulse));
+    let quieter = track(64, 0.5, 0.25, 0.76);
+    assert_eq!(score(&candidate), score(&quieter));
+    assert_eq!(candidate.discovery_score(&query), Some(raw(&candidate)));
+    assert!((score(&candidate) - raw(&candidate) - (1.0 - raw(&candidate)) / 4.0).abs() < 1e-12);
+    assert_eq!(score(&query), raw(&query));
+
+    let partial = track(124, 1.0, 0.25, 1.0);
+    let shorter = track(62, 1.0, 0.25, 0.76);
+    assert!((penalty(partial, shorter) - penalty(query, candidate) / 4.0).abs() < 1e-12);
+    assert_eq!(penalty(track(120, 1.0, 0.25, 1.0), candidate), 0.0);
+    assert_eq!(penalty(query, track(60, 1.0, 0.25, 0.76)), 0.0);
+}
+
+#[test]
+fn discovery_requires_both_average_and_intermittent_band_motion_for_a_boost() {
+    let mut report = analyze(&tone(440.0));
+    report.frames = 180 * u64::from(report.sample_rate);
+    report.rhythm = sonorill::Rhythm::default();
+    report.metrics.contrast = 0.0;
+    report.texture.onset_correlation = None;
+    let mut track = |pulse, change: Option<f64>, modulation: Option<f64>| {
+        report.metrics.rhythm = pulse;
+        report.metrics.density = pulse;
+        report.metrics.dynamics = pulse;
+        report.texture.spectral_change = change.map(|x| [x; 24]);
+        report.texture.spectral_modulation = modulation.map(|x| [x; 24]);
+        report.features().unwrap()
+    };
+    let query = track(1.0, Some(0.02), Some(0.25));
+    let matching = track(0.0, Some(0.02), Some(0.25));
+    assert!((penalty(query, matching) + 0.04).abs() < 1e-12);
+    let partial = track(0.0, Some(0.025), Some(0.40));
+    // Relative change and modulation contribute 0.8 and 0.5 respectively.
+    assert!((penalty(query, partial) + 0.04 * 0.4_f64.sqrt()).abs() < 1e-12);
+    for other in [
+        track(0.0, None, Some(0.25)),
+        track(0.0, Some(0.02), None),
+        track(0.0, Some(0.04), Some(0.25)),
+        track(0.0, Some(0.02), Some(0.50)),
+    ] {
+        assert_eq!(penalty(query, other), 0.0);
+        assert_eq!(penalty(other, query), 0.0);
+    }
+}
+
+#[test]
+fn discovery_adjustment_varies_continuously_with_duration_for_fixed_features() {
     let mut report = analyze(&tone(440.0));
     let rate = u64::from(report.sample_rate);
     report.rhythm.beat_frames.clear();
@@ -393,12 +467,17 @@ fn discovery_penalty_varies_continuously_with_duration_for_fixed_features() {
             let query = track(n, sustain, 1.0, 0.0);
             let after = track(n + 1, sustain, 1.0, 0.0);
             let mut last = 0.04;
-            for d in 1..=60 {
+            for d in 1..=65 {
                 let frames = d * rate;
                 for k in [frames - 1, frames, frames + 1] {
                     let candidate = track(k, 0.15, 0.8, motion);
                     let loss = penalty(query, candidate);
-                    assert!(loss >= 0.0 && loss <= last + 1e-12);
+                    assert!(loss.abs() <= 0.04 + 1e-12 && loss <= last + 1e-12);
+                    if k <= 60 * rate {
+                        assert!(loss >= 0.0);
+                    } else {
+                        assert!(loss <= 0.0);
+                    }
                     assert!((loss - penalty(before, candidate)).abs() < 1e-5);
                     assert!((loss - penalty(after, candidate)).abs() < 1e-5);
                     if k >= frames {

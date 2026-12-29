@@ -498,6 +498,13 @@ impl TrackFeatures {
     /// adjustments require band modulation on both tracks and spare close
     /// rhythm matches. The strongest discount applies within the 0.04 limit.
     ///
+    /// For a query over two minutes and a candidate over one minute,
+    /// similar timbre and RMS-to-peak ratios can raise the score by up
+    /// to 0.04 if both mean spectral change and band modulation agree.
+    /// The boost fades in over the next eight and four seconds respectively
+    /// and can close at most a quarter of the gap to a perfect score.
+    /// Missing change or modulation measurements disable it.
+    ///
     /// The result is directional. Score all candidates before taking the
     /// best matches. [Self::similarity] and [find_similar] remain symmetric
     /// in their pairwise scores and do not apply this adjustment.
@@ -520,13 +527,55 @@ impl TrackFeatures {
     /// ```
     pub fn discovery_score(&self, candidate: &Self) -> Option<f64> {
         let comparison = self.similarity(candidate, SimilarityWeights::DISCOVERY)?;
-        if self.duration <= MINUTE || candidate.duration >= MINUTE {
+        if candidate.duration >= MINUTE {
+            return Some(comparison.score + self.long_track_bonus(candidate, &comparison));
+        }
+        if self.duration <= MINUTE {
             return Some(comparison.score);
         }
         let motion = self.modulation_similarity(candidate);
         let penalty = duration_penalty(&comparison, self.duration, candidate.duration, motion);
         let adjusted = self.long_query_penalty(candidate, &comparison, motion, penalty);
         Some((comparison.score - adjusted).max(0.0))
+    }
+
+    // Compare two kinds of motion in the same bands. The mean absolute
+    // change can be alike even when intermittent attacks differ greatly.
+    fn long_track_bonus(&self, candidate: &Self, comparison: &Similarity) -> f64 {
+        if self.duration <= 2.0 * MINUTE
+            || candidate.duration <= MINUTE
+            || comparison.timbre <= 0.75
+        {
+            return 0.0;
+        }
+        // RMS relative to peak is unchanged by a uniform gain adjustment.
+        let gap = (self.sustain - candidate.sustain).abs();
+        if !gap.is_finite() || gap >= 0.10 {
+            return 0.0;
+        }
+        let (Some(left), Some(right)) = (&self.change, &candidate.change) else {
+            return 0.0;
+        };
+        let Some(motion) = self.modulation_similarity(candidate).filter(|m| *m > 0.50) else {
+            return 0.0;
+        };
+        let modulation = ((motion - 0.50) * 4.0).min(1.0);
+        // Keep near-empty bands from dominating the relative difference.
+        let distance: f64 = left
+            .iter()
+            .zip(right)
+            .map(|(a, b)| (a - b).abs() / (a.abs() + b.abs() + 0.005))
+            .sum();
+        let change = (2.0 - 12.0 * (distance / left.len() as f64)).clamp(0.0, 1.0);
+        let sustain = 1.0 - (10.0 * gap).powi(2);
+        let timbre = ((comparison.timbre - 0.75) * 8.0).min(1.0);
+        let support = sustain * timbre * (modulation * change).sqrt();
+
+        // Fade in on both duration boundaries. Preserve the separation of near-perfect matches.
+        let span =
+            long_query_weight(self.duration) * ((candidate.duration - MINUTE) / 4.0).min(1.0);
+        let headroom = MAX_ADJUSTMENT.min(0.25 * (1.0 - comparison.score));
+        headroom * span * support
     }
 
     fn long_query_penalty(
@@ -549,7 +598,7 @@ impl TrackFeatures {
         // Count how many query sections the candidate could cover.
         // Introduce the adjustment gradually after the two-minute mark.
         let sections = SECTIONS as f64 * duration / query;
-        let phase = ((query - 2.0 * MINUTE) / 8.0).min(1.0);
+        let phase = long_query_weight(query);
         // Fade the short-coverage penalty over 12–24 seconds or
         // one to two query sections, whichever interval is longer.
         let length = duration / 12.0;
@@ -588,7 +637,7 @@ impl TrackFeatures {
         let weight = phase * brief * taper * (1.0 - aligned) * risk * pulse_gap;
         // Spend the remaining budget once, even if several cues agree.
         let weight = weight.max(phase * pulse_gap * extra);
-        adjusted + (MAX_PENALTY - adjusted) * weight
+        adjusted + (MAX_ADJUSTMENT - adjusted) * weight
     }
 
     // Short excerpts get a light MFCC weight in timbre(). Cross-check
@@ -703,10 +752,14 @@ impl TrackFeatures {
 }
 
 const MINUTE: f64 = 60.0;
-const MAX_PENALTY: f64 = 0.04;
+const MAX_ADJUSTMENT: f64 = 0.04;
+
+fn long_query_weight(seconds: f64) -> f64 {
+    ((seconds - 2.0 * MINUTE) / 8.0).clamp(0.0, 1.0)
+}
 
 fn base_penalty(candidate_seconds: f64) -> f64 {
-    MAX_PENALTY * (1.0 - candidate_seconds / MINUTE)
+    MAX_ADJUSTMENT * (1.0 - candidate_seconds / MINUTE)
 }
 
 fn rhythm_gap(rhythm: f64) -> f64 {
@@ -753,7 +806,7 @@ fn duration_penalty(
                 .max(0.0)
                 .powi(2);
         let weight = late * brief * clip_mismatch(comparison, motion);
-        penalty += (MAX_PENALTY - penalty) * weight;
+        penalty += (MAX_ADJUSTMENT - penalty) * weight;
     }
     penalty
 }

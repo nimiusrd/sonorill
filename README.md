@@ -354,9 +354,19 @@ both tempo and rhythm can soften the discount. Missing MFCCs skip the
 envelope check. Both rules require measured band modulation and spare
 close rhythm matches. They share the 0.04 cap.
 
+When the query exceeds two minutes and the candidate exceeds one minute,
+the method can add up to 0.04. It looks for similar timbre and RMS-to-peak
+ratios, then checks both average spectral change and intermittent attacks
+across 24 bands. Uniform gain leaves the ratio unchanged. Missing spectral
+change or modulation on either track disables the boost.
+
+The boost fades in from 120 to 128 seconds for the query and from 60 to
+64 seconds for the candidate. It closes at most a quarter of the gap to
+1.0, so a score of 0.96 can rise to at most 0.97.
+
 This Rust method is directional. Apply it to **every** candidate before
 selecting the top results. The CLI, `find_similar` and `TrackFeatures::similarity`
-still compare the original features without this penalty.
+use the original scores without these adjustments.
 
 We tuned this heuristic on one local catalog of 9,076 tracks. Among 897
 queries lasting 60 to under 120 seconds, 268 had a clip under 30 seconds
@@ -371,15 +381,20 @@ Of 112 eligible queries, 33 returned a match, up from 31. Across all
 queries lasting 60 to under 120 seconds, all 145 previously matching
 pairs kept or improved their rank.
 
-Compared with `9091f50`, all scores for queries up to two minutes stayed
-the same. For 7,256 queries lasting at least two minutes, clips under
-30 seconds occupied 868 of 36,280 top-five slots, down from 898. Of
-7,164 queries with another title on the same album, 2,116 returned one
-in the top five, up from 2,109. All 3,096 previous matching pairs
-kept or improved their ranks, including 29 clips under 30 seconds.
-The 11 additional matches were all at least two minutes long. Tags
-were used only for evaluation. We tuned and evaluated on the same
-catalog. Results on other catalogs and listener preferences may differ.
+Compared with `5ae494c`, all scores stayed the same for queries up to
+120 seconds or candidates up to 60 seconds. Across 7,256 queries lasting
+at least two minutes, clips under 30 seconds took 650 top-five slots,
+down from 868. No clip under a minute moved up.
+
+Of 7,164 queries with another title on the same album, 2,511 returned one
+in the top five, up from 2,116. There were 492 gains and 97 losses.
+Among 1,840 eligible queries from 159 albums held out of tuning, hits rose
+from 528 to 630. A separate check of same-album pairs differing only by
+a subtitle fell from 28 to 20 hits out of 142 queries.
+
+Tags served only to evaluate results and split the queries. Both groups
+searched the same catalog. Results on other catalogs and listener
+preferences may differ.
 
 The [catalog example](examples/catalog.rs) reuses the same features for two searches.
 
