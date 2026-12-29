@@ -488,9 +488,15 @@ impl TrackFeatures {
     /// or all of the extra motion penalty. Very brief clips can lose
     /// more when the query has a high RMS-to-peak ratio or their band
     /// powers differ. A close match in band motion helps once a clip
-    /// spans more than one of the query's 16 sections. Both adjustments
-    /// fade in from 120 to 128 seconds and require measured modulation on
-    /// both tracks. They preserve the 0.04 limit and spare rhythm matches.
+    /// spans more than one of the query's 16 sections. Fragments shorter
+    /// than both 12 seconds and one section get less credit for coverage.
+    /// For clips under 48 seconds, a high score can also be discounted
+    /// when both MFCC envelopes are available and differ substantially.
+    /// This check starts when the query exceeds two minutes plus 1.5
+    /// times the clip length. Strongly matching band motion or a fade
+    /// backed by tempo and rhythm can soften this discount. All of these
+    /// adjustments require band modulation on both tracks and spare close
+    /// rhythm matches. The strongest discount applies within the 0.04 limit.
     ///
     /// The result is directional. Score all candidates before taking the
     /// best matches. [Self::similarity] and [find_similar] remain symmetric
@@ -519,14 +525,14 @@ impl TrackFeatures {
         }
         let motion = self.modulation_similarity(candidate);
         let penalty = duration_penalty(&comparison, self.duration, candidate.duration, motion);
-        let adjusted = self.long_query_penalty(candidate, comparison.rhythm, motion, penalty);
+        let adjusted = self.long_query_penalty(candidate, &comparison, motion, penalty);
         Some((comparison.score - adjusted).max(0.0))
     }
 
     fn long_query_penalty(
         &self,
         candidate: &Self,
-        rhythm: f64,
+        comparison: &Similarity,
         motion: Option<f64>,
         penalty: f64,
     ) -> f64 {
@@ -535,7 +541,7 @@ impl TrackFeatures {
         };
         let query = self.duration;
         let duration = candidate.duration;
-        let pulse_gap = rhythm_gap(rhythm);
+        let pulse_gap = rhythm_gap(comparison.rhythm);
         if query <= 2.0 * MINUTE || pulse_gap == 0.0 {
             return penalty;
         }
@@ -546,11 +552,19 @@ impl TrackFeatures {
         let phase = ((query - 2.0 * MINUTE) / 8.0).min(1.0);
         // Fade the short-coverage penalty over 12–24 seconds or
         // one to two query sections, whichever interval is longer.
-        let brief = (2.0 - sections.min(duration / 12.0))
-            .clamp(0.0, 1.0)
-            .powi(2);
+        let length = duration / 12.0;
+        let brief = (2.0 - sections.min(length)).clamp(0.0, 1.0).powi(2);
+        // A fragment can move up when other short clips move down.
+        // Release this safeguard as it approaches 12 s or one section.
+        let fragment = ((1.0 - sections.max(length)) / 0.25).clamp(0.0, 1.0);
+        // Give band motion more weight as the clip spans 1–1.5 query
+        // sections. Require a stronger match to discount an envelope gap.
+        let motion = motion_match(motion);
+        let aligned = motion * ((sections - 1.0) / 0.5).clamp(0.0, 1.0);
+        let mismatch = self.envelope_mismatch(candidate, comparison, motion * aligned);
+        let extra = fragment.max(mismatch);
         let basic = base_penalty(duration);
-        if brief == 0.0 && penalty <= basic {
+        if brief == 0.0 && penalty <= basic && extra == 0.0 {
             return penalty;
         }
 
@@ -569,12 +583,43 @@ impl TrackFeatures {
             adjusted -= (penalty - basic) * phase * support;
         }
 
-        // Trust a close match in band modulation after a section and
-        // a half. Taper the remaining adjustment over 30–60 seconds.
-        let aligned = motion_match(motion) * ((sections - 1.0) / 0.5).clamp(0.0, 1.0);
+        // Taper the short-coverage adjustment over 30–60 seconds.
         let taper = 1.0 - (duration / 30.0 - 1.0).max(0.0).powi(2);
         let weight = phase * brief * taper * (1.0 - aligned) * risk * pulse_gap;
+        // Spend the remaining budget once, even if several cues agree.
+        let weight = weight.max(phase * pulse_gap * extra);
         adjusted + (MAX_PENALTY - adjusted) * weight
+    }
+
+    // Short excerpts get a light MFCC weight in timbre(). Cross-check
+    // high scores against the envelope when the query is much longer.
+    fn envelope_mismatch(
+        &self,
+        candidate: &Self,
+        comparison: &Similarity,
+        motion_support: f64,
+    ) -> f64 {
+        let duration = candidate.duration;
+        let margin = self.duration - 2.0 * MINUTE - 1.5 * duration;
+        let seconds_per_section = duration / SECTIONS as f64;
+        if seconds_per_section >= 3.0 || margin <= 0.0 || comparison.score <= 0.75 {
+            return 0.0;
+        }
+        let (Some(x), Some(y)) = (&self.mfcc, &candidate.mfcc) else {
+            return 0.0;
+        };
+        let gap = ((0.625 - x.envelope_similarity(y)) / 0.125).clamp(0.0, 1.0);
+        let high = ((comparison.score - 0.75) / 0.05).min(1.0);
+        let short = (3.0 - seconds_per_section).min(1.0);
+
+        // As the regular timbre comparison gains context (2 s per
+        // section), release this check. A fade needs both a close tempo
+        // and compatible rhythm to support a different envelope.
+        let pace = comparison.tempo.map_or(0.0, tempo_match);
+        let rhythm = ((comparison.rhythm - 0.65) / 0.05).clamp(0.0, 1.0);
+        let fade = (2.0 * self.fade_support(candidate)).min(1.0);
+        let support = motion_support.max(pace * rhythm * fade);
+        (margin / 30.0).min(1.0) * short * gap * high * (1.0 - support)
     }
 
     fn fade_support(&self, candidate: &Self) -> f64 {
@@ -668,6 +713,10 @@ fn rhythm_gap(rhythm: f64) -> f64 {
     ((0.90 - rhythm) / 0.025).clamp(0.0, 1.0)
 }
 
+fn tempo_match(tempo: f64) -> f64 {
+    (2.0 - 24.0 * (1.0 - tempo)).clamp(0.0, 1.0)
+}
+
 fn motion_match(motion: f64) -> f64 {
     ((motion - 0.70) / 0.05).clamp(0.0, 1.0)
 }
@@ -750,7 +799,7 @@ fn minute_penalty(
     let (relief, fade_seconds) = if let Some(tempo) = comparison.tempo {
         // Use the stronger of close tempi and similar band modulation.
         // Never count both as independent evidence.
-        let pace = (2.0 - 24.0 * (1.0 - tempo)).clamp(0.0, 1.0);
+        let pace = tempo_match(tempo);
         let motion = modulation.map_or(0.0, motion_match);
         // Fade this evidence in between 15 and 30 seconds.
         let span = (candidate_seconds / CLIP_SECONDS - 1.0).clamp(0.0, 1.0);

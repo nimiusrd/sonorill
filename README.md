@@ -343,6 +343,17 @@ match in band modulation helps once the clip spans more than one of
 the query's 16 sections. These adjustments fade in from 120 to 128
 seconds and use the same rhythm and missing-data safeguards.
 
+For a query longer than two minutes, a clip shorter than both 12 seconds
+and one query section can also lose points. This keeps fragments from
+moving up when longer excerpts move down. For clips under 48 seconds,
+the method checks high scores against the spectral envelope (MFCCs)
+when the query exceeds two minutes plus 1.5 times the clip length.
+This check fades out from 32 to 48 seconds as the usual timbre comparison
+gets more context. Strongly matching band motion or a fade supported by
+both tempo and rhythm can soften the discount. Missing MFCCs skip the
+envelope check. Both rules require measured band modulation and spare
+close rhythm matches. They share the 0.04 cap.
+
 This Rust method is directional. Apply it to **every** candidate before
 selecting the top results. The CLI, `find_similar` and `TrackFeatures::similarity`
 still compare the original features without this penalty.
@@ -360,14 +371,15 @@ Of 112 eligible queries, 33 returned a match, up from 31. Across all
 queries lasting 60 to under 120 seconds, all 145 previously matching
 pairs kept or improved their rank.
 
-Compared with `3060617`, all scores for queries of up to two minutes
-stayed the same. For 7,256 queries lasting at least two minutes,
-clips under 30 seconds occupied 898 of 36,280 top-five slots, down
-from 992. Of 7,164 queries with another title on the same album,
-2,109 returned one in the top five, up from 2,105. All 3,085 previous
-matching pairs stayed in the top five, with 11 additions. Album and
-title tags were used only for evaluation. Listener preferences and
-results on other catalogs may differ.
+Compared with `9091f50`, all scores for queries up to two minutes stayed
+the same. For 7,256 queries lasting at least two minutes, clips under
+30 seconds occupied 868 of 36,280 top-five slots, down from 898. Of
+7,164 queries with another title on the same album, 2,116 returned one
+in the top five, up from 2,109. All 3,096 previous matching pairs
+kept or improved their ranks, including 29 clips under 30 seconds.
+The 11 additional matches were all at least two minutes long. Tags
+were used only for evaluation. We tuned and evaluated on the same
+catalog. Results on other catalogs and listener preferences may differ.
 
 The [catalog example](examples/catalog.rs) reuses the same features for two searches.
 
