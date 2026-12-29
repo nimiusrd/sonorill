@@ -172,8 +172,10 @@ together. `pitch_contour` summarizes pitch movement in 16 sections.
 Each has fixed size and is `None` when unavailable.
 `Mfcc::from_stats` accepts external means and spreads. Compare statistics
 computed with matching filter banks and conventions. If you replace `mfcc`
-with imported statistics, clear `mfcc_correlations` too. Excerpt scoring
-still needs `spectral_change` and `spectral_edges` on both recordings.
+with imported statistics, restore the corresponding correlations with
+`MfccCorrelations::from_values(saved)` or leave them unset. It accepts
+the 51 signed bytes from `values()` and rejects −128 or an incorrect length.
+Excerpt scoring still needs `spectral_change` and `spectral_edges` on both recordings.
 
 **Existing Rust code** that builds `Texture` with struct literals can add
 `spectral_modulation: None` and, if needed, `mfcc_correlations: None`.
@@ -265,7 +267,9 @@ To use the published source, pin the Git tag in your application's `Cargo.toml`.
 sonorill = { git = "https://github.com/nimiusrd/sonorill.git", tag = "v0.1.0" }
 ```
 
-For a local checkout next to your application, add this to the application's Cargo manifest.
+The `v0.1.0` tag predates `TrackFeatures::discovery_score` and
+`MfccCorrelations::from_values`. To use those methods, point your
+application at a local checkout of this revision.
 
 ```toml
 [dependencies]
@@ -308,6 +312,26 @@ For repeated searches, store the fixed-size `TrackFeatures` returned by
 other tracks without decoding them again. Compare two summaries directly
 with `TrackFeatures::similarity`. Tracks at or below −60 dBFS peak return
 `None`. The features have no stable format for storage on disk.
+
+Use `query.discovery_score(&candidate)` to rank a library that mixes songs
+and short clips. It starts with `DISCOVERY`, then subtracts up to 0.04 from
+candidates shorter than a minute when the query is longer than a minute.
+For queries between one and two minutes, closely matched tempos or similar
+changes in the 24 frequency bands can soften this penalty for candidates
+longer than 15 seconds when both BPMs are available. With a missing BPM,
+the relief is at most one eighth of the penalty. Short queries retain the
+original score.
+
+This Rust method is directional. Apply it to **every** candidate before
+selecting the top results. The CLI, `find_similar` and `TrackFeatures::similarity`
+still compare the original features without this penalty.
+
+We tuned this heuristic on one local catalog of 9,076 tracks. Among 897
+queries lasting 60 to under 120 seconds, the number with a clip under
+30 seconds in the top five fell from 427 to 275. For the 505 queries with
+another title by the same artist on another album, both rankings found a
+match in 96 cases, with four gains and four losses. These tags are a proxy
+for similarity. Listener preferences and other catalogs may differ.
 
 The [catalog example](examples/catalog.rs) reuses the same features for two searches.
 

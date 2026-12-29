@@ -37,6 +37,75 @@ fn silent_streams_have_no_search_features() {
 }
 
 #[test]
+fn discovery_ranking_penalizes_only_short_candidates_of_longer_queries() {
+    let mut report = analyze(&pulse(220.0, 120));
+    let mut track = |seconds: u64, bpm, motion| {
+        report.frames = u64::from(report.sample_rate) * seconds;
+        report.rhythm.bpm = bpm;
+        report.texture.spectral_modulation = motion;
+        report.features().unwrap()
+    };
+    let query = track(90, Some(120.0), Some([0.2; 24]));
+    let long = track(120, Some(120.0), None);
+    let minute = track(60, None, None);
+    let short = track(30, Some(120.0), None);
+    let raw = |a: TrackFeatures, b| {
+        a.similarity(&b, SimilarityWeights::DISCOVERY)
+            .unwrap()
+            .score
+    };
+    let penalty = |a: TrackFeatures, b| raw(a, b) - a.discovery_score(&b).unwrap();
+    assert_eq!(raw(query, short), raw(short, query));
+    assert_eq!(penalty(short, query), 0.0);
+    assert_eq!(penalty(minute, short), 0.0);
+    assert_eq!(penalty(query, minute), 0.0);
+    assert!((penalty(long, short) - 0.02).abs() < 1e-12);
+    assert!((penalty(query, short) - 0.005).abs() < 1e-12);
+
+    // Missing tempo on either side puts a ceiling on the relief.
+    let unknown = track(30, None, Some([0.2; 24]));
+    let no_tempo = track(90, None, Some([0.2; 24]));
+    assert!((penalty(query, unknown) - 0.0175).abs() < 1e-12);
+    assert!((penalty(no_tempo, short) - 0.0175).abs() < 1e-12);
+    let far = track(30, Some(160.0), None);
+    let similar_motion = track(30, Some(160.0), Some([0.2; 24]));
+    assert!((penalty(query, far) - 0.015).abs() < 1e-12);
+    assert!((penalty(query, similar_motion) - 0.005).abs() < 1e-12);
+    let longer = track(45, Some(160.0), None);
+    let close = track(45, Some(120.0), None);
+    assert!((penalty(query, longer) - 0.004375).abs() < 1e-12);
+    assert!((penalty(query, close) - 0.002).abs() < 1e-12);
+    let clip = track(6, Some(120.0), Some([0.2; 24]));
+    assert!((penalty(query, clip) - 0.0342).abs() < 1e-12);
+}
+
+#[test]
+fn discovery_can_recover_a_tempo_match_near_two_minutes() {
+    let mut report = analyze(&tone(440.0));
+    let mut track = |seconds: u64, bpm| {
+        report.frames = u64::from(report.sample_rate) * seconds;
+        report.rhythm.bpm = bpm;
+        report.features().unwrap()
+    };
+    let query = track(118, Some(120.0));
+    let close = track(32, Some(121.0));
+    let unknown = track(45, None);
+    let raw = |b| {
+        query
+            .similarity(&b, SimilarityWeights::DISCOVERY)
+            .unwrap()
+            .score
+    };
+    assert!(raw(close) < raw(unknown));
+    assert!(query.discovery_score(&close).unwrap() > query.discovery_score(&unknown).unwrap());
+    let transition = track(119, Some(120.0));
+    let long = track(120, Some(120.0));
+    let score = |q: &TrackFeatures| q.discovery_score(&close).unwrap();
+    assert!((score(&transition) - (score(&query) + score(&long)) / 2.0).abs() < 1e-12);
+    assert!(long.discovery_score(&close).unwrap() < long.discovery_score(&unknown).unwrap());
+}
+
+#[test]
 fn metrics_remain_bounded_for_short_loud_and_partial_blocks() {
     for samples in [
         vec![f32::MAX],

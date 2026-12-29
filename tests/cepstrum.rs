@@ -1,4 +1,4 @@
-use sonorill::{Analyzer, MFCC_COUNT, Mfcc};
+use sonorill::{Analyzer, MFCC_COUNT, Mfcc, MfccCorrelations};
 use std::f32::consts::TAU;
 
 #[test]
@@ -18,6 +18,20 @@ fn imported_summaries_reject_invalid_stats_and_compare_extremes_symmetrically() 
     assert_eq!(a.similarity(&a), 1.0);
     assert_eq!(a.similarity(&b), b.similarity(&a));
     assert!((0.0..1.0).contains(&a.similarity(&b)));
+}
+
+#[test]
+fn imported_correlations_check_length_and_signed_range() {
+    for value in [-127, 0, 127] {
+        let values = [value; 51];
+        let restored = MfccCorrelations::from_values(&values).unwrap();
+        assert_eq!(restored.values(), values);
+    }
+    assert!(MfccCorrelations::from_values(&[0; 50]).is_none());
+    assert!(MfccCorrelations::from_values(&[0; 52]).is_none());
+    let mut invalid = [0; 51];
+    invalid[50] = i8::MIN;
+    assert!(MfccCorrelations::from_values(&invalid).is_none());
 }
 
 #[test]
@@ -45,6 +59,10 @@ fn cepstrum_survives_gain_polarity_and_incomplete_stereo_frames() {
     let b = stereo.mfcc.unwrap();
     let correlations = mono.mfcc_correlations.unwrap();
     assert_eq!(correlations, stereo.mfcc_correlations.unwrap());
+    assert_eq!(
+        MfccCorrelations::from_values(correlations.values()),
+        Some(correlations)
+    );
     assert!(correlations.values().iter().any(|&value| value != 0));
     assert!(a.std_dev().iter().any(|&v| v > 1.0));
     assert!(a.similarity(&b) > 1.0 - 1e-12);
@@ -88,6 +106,7 @@ fn only_comparable_long_tracks_use_joint_motion_to_break_a_tie() {
     };
     let seed = track(64, Some(a));
     let other = track(64, Some(b));
+    assert_eq!(other, track(64, MfccCorrelations::from_values(b.values())));
     let timbre = |candidate| seed.similarity(&candidate, weights).unwrap().timbre;
     let full = timbre(other);
     assert!((full - (0.625 + 0.375 * a.similarity(&b))).abs() < 1e-12);

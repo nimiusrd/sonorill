@@ -434,6 +434,15 @@ impl TrackFeatures {
         }
     }
 
+    // Compare relative changes in each band. Intermittent high-frequency
+    // sounds can distinguish mixes even when the bass dominates.
+    fn modulation_similarity(&self, other: &Self) -> Option<f64> {
+        let left = self.modulation.as_ref()?;
+        let right = other.modulation.as_ref()?;
+        let error: f64 = left.iter().zip(right).map(|(l, r)| (l - r).powi(2)).sum();
+        Some((1.0 + 4.0 * (error / left.len() as f64).sqrt()).recip())
+    }
+
     fn timbre(&self, other: &Self, shorter: f64, longer: f64, context: f64) -> f64 {
         let spectral = self.spectral_balance(other, shorter, longer);
         let (Some(x), Some(y)) = (&self.mfcc, &other.mfcc) else {
@@ -449,29 +458,55 @@ impl TrackFeatures {
             return brief();
         };
         let full = 0.125 * spectral + 0.5 * x.envelope_similarity(y) + 0.375 * a.similarity(b);
-        let full = match (&self.modulation, &other.modulation) {
-            (Some(left), Some(right)) => {
-                // Compare relative changes in each band. An intermittent
-                // high-frequency sound can distinguish otherwise similar
-                // spectra even when the bass carries most of the power.
-                let squared = left
-                    .iter()
-                    .zip(right)
-                    .map(|(u, v)| (u - v).powi(2))
-                    .sum::<f64>();
-                let rms = (squared / BANDS as f64).sqrt();
-                let modulation = (1.0 + 4.0 * rms).recip();
-                // One intermittent band must not overrule the spectrum
-                // and envelope. Limit the change in timbre to 3/128.
-                full + 0.375 * (modulation - full).clamp(-0.0625, 0.0625)
-            }
-            _ => full,
+        // One intermittent band must not overrule the spectrum
+        // and envelope. Limit the change in timbre to 3/128.
+        let full = match self.modulation_similarity(other) {
+            Some(modulation) => full + 0.375 * (modulation - full).clamp(-0.0625, 0.0625),
+            None => full,
         };
         if context == 1.0 {
             return full;
         }
         let short = brief();
         short + context * (full - short)
+    }
+
+    /// Rank `candidate` for this query using [SimilarityWeights::DISCOVERY].
+    ///
+    /// For queries longer than a minute, reduce the score of candidates
+    /// shorter than a minute by up to 0.04. For queries under two minutes,
+    /// close tempos or similar band modulation can soften the penalty when
+    /// both tempos are available. Scores remain in 0..=1.
+    ///
+    /// The result is directional. Score all candidates before taking the
+    /// best matches. [Self::similarity] and [find_similar] remain symmetric
+    /// in their pairwise scores and do not apply this adjustment.
+    ///
+    /// ```
+    /// use sonorill::TrackFeatures;
+    /// use std::collections::BTreeMap;
+    ///
+    /// fn suggestions(tracks: &BTreeMap<u32, TrackFeatures>, source: u32) -> Vec<(u32, f64)> {
+    ///     let Some(query) = tracks.get(&source) else { return Vec::new() };
+    ///     let mut hits: Vec<_> = tracks.iter()
+    ///         .filter(|(id, _)| **id != source)
+    ///         .filter_map(|(&id, candidate)| Some((id, query.discovery_score(candidate)?)))
+    ///         .collect();
+    ///     // A stable sort keeps ascending IDs on ties.
+    ///     hits.sort_by(|a, b| b.1.total_cmp(&a.1));
+    ///     hits.truncate(5);
+    ///     hits
+    /// }
+    /// ```
+    pub fn discovery_score(&self, candidate: &Self) -> Option<f64> {
+        let comparison = self.similarity(candidate, SimilarityWeights::DISCOVERY)?;
+        Some(adjust_for_duration(
+            comparison.score,
+            self.duration,
+            candidate.duration,
+            comparison.tempo,
+            || self.modulation_similarity(candidate),
+        ))
     }
 
     /// Compare two tracks. Returns None if every weighted component is unavailable
@@ -544,6 +579,49 @@ impl TrackFeatures {
     }
 }
 
+fn adjust_for_duration(
+    score: f64,
+    query_seconds: f64,
+    candidate_seconds: f64,
+    tempo: Option<f64>,
+    modulation: impl FnOnce() -> Option<f64>,
+) -> f64 {
+    const MINUTE: f64 = 60.0;
+    const MAX_PENALTY: f64 = 0.04;
+    const CLIP_SECONDS: f64 = 15.0;
+    if query_seconds <= MINUTE || candidate_seconds >= MINUTE {
+        return score;
+    }
+    let penalty = MAX_PENALTY * (1.0 - candidate_seconds / MINUTE);
+    if query_seconds >= 2.0 * MINUTE {
+        return (score - penalty).max(0.0);
+    }
+
+    // Without two tempos, restore at most 1/8 of the penalty.
+    let minimum = candidate_seconds.min(CLIP_SECONDS) / (2.0 * MINUTE);
+    let (relief, fade_seconds) = if let Some(tempo) = tempo {
+        // Use the stronger of close tempi and similar band modulation.
+        // Never count both as independent evidence.
+        let pace = (2.0 - 24.0 * (1.0 - tempo)).clamp(0.0, 1.0);
+        let motion = modulation().map_or(0.0, |v| ((v - 0.70) / 0.05).clamp(0.0, 1.0));
+        // Fade this evidence in between 15 and 30 seconds.
+        let span = (candidate_seconds / CLIP_SECONDS - 1.0).clamp(0.0, 1.0);
+        let ratio = candidate_seconds / MINUTE;
+        let evidence = ratio.min(0.5) * (1.0 + 2.0 * span * pace.max(motion));
+        // Preserve longer candidates when both cues are weak. Always
+        // retain at least a fifth of the ramped penalty.
+        let supported = ratio * ratio.max(evidence);
+        (supported.clamp(minimum, 0.8), 2.0)
+    } else {
+        (minimum, 5.0)
+    };
+
+    // Ramp up from 60 to 72 s. Reach the full penalty at two minutes.
+    let ramp = ((query_seconds - MINUTE) / 12.0).min(1.0);
+    let fade = ((2.0 * MINUTE - query_seconds) / fade_seconds).min(1.0);
+    (score - penalty * ramp * (1.0 - relief * fade)).max(0.0)
+}
+
 /// A search hit, borrowing its identifier from the collection.
 #[derive(Debug, PartialEq)]
 pub struct Match<'a, K> {
@@ -559,6 +637,7 @@ pub struct Match<'a, K> {
 /// To exclude alternate recordings of the same work, use [find_similar_by_work].
 /// To discourage redundant results after the first hit, use [find_diverse].
 /// To favor tracks with other close matches in common, use [find_neighbors].
+/// To downrank short clips in a mixed-duration catalog, use [TrackFeatures::discovery_score].
 ///
 /// ```
 /// use sonorill::{Analyzer, find_similar, SimilarityWeights};
