@@ -319,8 +319,14 @@ candidates shorter than a minute when the query is longer than a minute.
 For queries between one and two minutes, closely matched tempos or similar
 changes in the 24 frequency bands can soften this penalty for candidates
 longer than 15 seconds when both BPMs are available. With a missing BPM,
-the relief is at most one eighth of the penalty. Short queries retain the
-original score.
+the relief is at most one eighth of the penalty. Queries up to one minute
+retain the original score.
+
+For queries over 100 and under 120 seconds, a strong mismatch in rhythm
+or band modulation limits the relief for clips shorter than 30 seconds.
+Missing band measurements count as neither agreement nor disagreement.
+For clips of 20 seconds or less, relief fades from 115 to 120 seconds
+even when both tempos are known.
 
 This Rust method is directional. Apply it to **every** candidate before
 selecting the top results. The CLI, `find_similar` and `TrackFeatures::similarity`
@@ -328,10 +334,17 @@ still compare the original features without this penalty.
 
 We tuned this heuristic on one local catalog of 9,076 tracks. Among 897
 queries lasting 60 to under 120 seconds, the number with a clip under
-30 seconds in the top five fell from 427 to 275. For the 505 queries with
-another title by the same artist on another album, both rankings found a
-match in 96 cases, with four gains and four losses. These tags are a proxy
-for similarity. Listener preferences and other catalogs may differ.
+30 seconds in the top five fell from 427 to 271 compared with unadjusted
+`DISCOVERY`. For the 505 queries with another title by the same artist on
+another album, both rankings found a match in 96 cases, with four gains
+and four losses.
+
+Among 186 queries lasting 105 to under 120 seconds, 49 included a clip
+under 30 seconds in the top five with the previous duration adjustment
+(`6db7b3c`). The revised adjustment brought that down to 45. All 49
+matching pairs across the 31 previously successful queries kept their
+ranks. These tags are a proxy for similarity. Listener preferences and
+other catalogs may differ.
 
 The [catalog example](examples/catalog.rs) reuses the same features for two searches.
 

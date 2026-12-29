@@ -476,7 +476,9 @@ impl TrackFeatures {
     /// For queries longer than a minute, reduce the score of candidates
     /// shorter than a minute by up to 0.04. For queries under two minutes,
     /// close tempos or similar band modulation can soften the penalty when
-    /// both tempos are available. Scores remain in 0..=1.
+    /// both tempos are available. Near two minutes, a strong mismatch
+    /// in rhythm or band modulation limits this relief for clips shorter
+    /// than 30 seconds. Scores remain in 0..=1.
     ///
     /// The result is directional. Score all candidates before taking the
     /// best matches. [Self::similarity] and [find_similar] remain symmetric
@@ -501,10 +503,9 @@ impl TrackFeatures {
     pub fn discovery_score(&self, candidate: &Self) -> Option<f64> {
         let comparison = self.similarity(candidate, SimilarityWeights::DISCOVERY)?;
         Some(adjust_for_duration(
-            comparison.score,
+            &comparison,
             self.duration,
             candidate.duration,
-            comparison.tempo,
             || self.modulation_similarity(candidate),
         ))
     }
@@ -580,15 +581,15 @@ impl TrackFeatures {
 }
 
 fn adjust_for_duration(
-    score: f64,
+    comparison: &Similarity,
     query_seconds: f64,
     candidate_seconds: f64,
-    tempo: Option<f64>,
     modulation: impl FnOnce() -> Option<f64>,
 ) -> f64 {
     const MINUTE: f64 = 60.0;
     const MAX_PENALTY: f64 = 0.04;
     const CLIP_SECONDS: f64 = 15.0;
+    let score = comparison.score;
     if query_seconds <= MINUTE || candidate_seconds >= MINUTE {
         return score;
     }
@@ -597,13 +598,32 @@ fn adjust_for_duration(
         return (score - penalty).max(0.0);
     }
 
-    // Without two tempos, restore at most 1/8 of the penalty.
-    let minimum = candidate_seconds.min(CLIP_SECONDS) / (2.0 * MINUTE);
-    let (relief, fade_seconds) = if let Some(tempo) = tempo {
+    // Keep scores for candidates >= 30 s unchanged. Lowering those can
+    // promote even shorter clips. Taper the extra correction over 29–30 s.
+    let late = ((query_seconds - 100.0) / 5.0).clamp(0.0, 1.0);
+    let brief = 1.0 - (candidate_seconds - 29.0).clamp(0.0, 1.0).powi(2);
+    let weight = late * brief;
+    let modulation = if comparison.tempo.is_some() || weight > 0.0 {
+        modulation()
+    } else {
+        None
+    };
+    // Use the larger disagreement once. Missing motion is not a mismatch.
+    let rhythm_gap = (0.60 - comparison.rhythm) / 0.05;
+    let motion_gap = modulation.map_or(0.0, |v| 0.60 - v);
+    let retained = |motion_range: f64| {
+        let mismatch = rhythm_gap.max(motion_gap / motion_range).clamp(0.0, 1.0);
+        1.0 - weight * mismatch
+    };
+
+    // Retain some of the duration-only relief (at most 1/8) for moderate
+    // motion differences. Demand closer agreement for the extra relief.
+    let base_relief = candidate_seconds.min(CLIP_SECONDS * retained(0.15)) / (2.0 * MINUTE);
+    let (relief, fade_seconds) = if let Some(tempo) = comparison.tempo {
         // Use the stronger of close tempi and similar band modulation.
         // Never count both as independent evidence.
         let pace = (2.0 - 24.0 * (1.0 - tempo)).clamp(0.0, 1.0);
-        let motion = modulation().map_or(0.0, |v| ((v - 0.70) / 0.05).clamp(0.0, 1.0));
+        let motion = modulation.map_or(0.0, |v| ((v - 0.70) / 0.05).clamp(0.0, 1.0));
         // Fade this evidence in between 15 and 30 seconds.
         let span = (candidate_seconds / CLIP_SECONDS - 1.0).clamp(0.0, 1.0);
         let ratio = candidate_seconds / MINUTE;
@@ -611,9 +631,12 @@ fn adjust_for_duration(
         // Preserve longer candidates when both cues are weak. Always
         // retain at least a fifth of the ramped penalty.
         let supported = ratio * ratio.max(evidence);
-        (supported.clamp(minimum, 0.8), 2.0)
+        // Fade out over the full five seconds for clips up to 20 s,
+        // even with a known tempo. By 25 s, the fade lasts two seconds.
+        let fade = 5.0 - 3.0 * ((candidate_seconds - 20.0) / 5.0).clamp(0.0, 1.0);
+        ((supported.min(0.8) * retained(0.05)).max(base_relief), fade)
     } else {
-        (minimum, 5.0)
+        (base_relief, 5.0)
     };
 
     // Ramp up from 60 to 72 s. Reach the full penalty at two minutes.

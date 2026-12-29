@@ -36,6 +36,13 @@ fn silent_streams_have_no_search_features() {
     }
 }
 
+fn penalty(query: TrackFeatures, candidate: TrackFeatures) -> f64 {
+    let raw = query
+        .similarity(&candidate, SimilarityWeights::DISCOVERY)
+        .unwrap();
+    raw.score - query.discovery_score(&candidate).unwrap()
+}
+
 #[test]
 fn discovery_ranking_penalizes_only_short_candidates_of_longer_queries() {
     let mut report = analyze(&pulse(220.0, 120));
@@ -54,7 +61,6 @@ fn discovery_ranking_penalizes_only_short_candidates_of_longer_queries() {
             .unwrap()
             .score
     };
-    let penalty = |a: TrackFeatures, b| raw(a, b) - a.discovery_score(&b).unwrap();
     assert_eq!(raw(query, short), raw(short, query));
     assert_eq!(penalty(short, query), 0.0);
     assert_eq!(penalty(minute, short), 0.0);
@@ -103,6 +109,67 @@ fn discovery_can_recover_a_tempo_match_near_two_minutes() {
     let score = |q: &TrackFeatures| q.discovery_score(&close).unwrap();
     assert!((score(&transition) - (score(&query) + score(&long)) / 2.0).abs() < 1e-12);
     assert!(long.discovery_score(&close).unwrap() < long.discovery_score(&unknown).unwrap());
+}
+
+#[test]
+fn discovery_restricts_short_matches_when_the_tempo_masks_a_disagreement() {
+    let mut report = analyze(&tone(440.0));
+    report.rhythm.beat_frames.clear();
+    report.texture.onset_correlation = None;
+    let mut track = |seconds: u64, bpm, pulse, motion| {
+        report.frames = u64::from(report.sample_rate) * seconds;
+        report.rhythm.bpm = bpm;
+        report.metrics.rhythm = pulse;
+        report.texture.spectral_modulation = motion;
+        report.features().unwrap()
+    };
+    let bpm = Some(120.0);
+    let steady = Some([0.2; 24]);
+    let varied = Some([0.7; 24]);
+    let earlier = track(100, bpm, 1.0, steady);
+    let later = track(110, bpm, 1.0, steady);
+    let close = track(24, bpm, 1.0, steady);
+    let wrong_motion = track(24, bpm, 1.0, varied);
+    let wrong_pulse = track(24, bpm, 0.0, steady);
+    let no_motion = track(24, bpm, 1.0, None);
+    let no_tempo = track(24, None, 1.0, varied);
+    assert_eq!(
+        later.similarity(&close, SimilarityWeights::DISCOVERY),
+        later.similarity(&wrong_motion, SimilarityWeights::DISCOVERY)
+    );
+    assert!((penalty(earlier, wrong_motion) - 0.015552).abs() < 1e-12);
+    assert!((penalty(later, close) - 0.015552).abs() < 1e-12);
+    assert_eq!(penalty(later, no_motion), penalty(later, close));
+    for clip in [wrong_motion, wrong_pulse, no_tempo] {
+        assert!((penalty(later, clip) - 0.024).abs() < 1e-12);
+        assert_eq!(penalty(clip, later), 0.0);
+    }
+    // A moderate difference in motion alone cannot erase all the
+    // duration-based relief for very short clips.
+    let brief = track(7, bpm, 1.0, Some([0.42; 24]));
+    assert!((penalty(earlier, brief) - penalty(later, brief)).abs() < 1e-12);
+    for seconds in [30, 31, 35, 45] {
+        let longer = track(seconds, bpm, 0.0, varied);
+        assert_eq!(penalty(earlier, longer), penalty(later, longer));
+    }
+}
+
+#[test]
+fn discovery_fades_brief_clips_earlier_than_longer_matches() {
+    let mut report = analyze(&tone(440.0));
+    let mut track = |seconds: u64| {
+        report.frames = u64::from(report.sample_rate) * seconds;
+        report.rhythm.bpm = Some(120.0);
+        report.features().unwrap()
+    };
+    let early = track(115);
+    let late = track(118);
+    let end = track(120);
+    let brief = track(20);
+    let longer = track(25);
+    let expected = 0.4 * penalty(early, brief) + 0.6 * penalty(end, brief);
+    assert!((penalty(late, brief) - expected).abs() < 1e-12);
+    assert_eq!(penalty(late, longer), penalty(early, longer));
 }
 
 #[test]
