@@ -1,6 +1,6 @@
 use sonorill::{
-    Analyzer, Metrics, Report, SECTIONS, SimilarityWeights, TrackFeatures, find_similar,
-    find_similar_by_work,
+    Analyzer, MFCC_COUNT, Metrics, Mfcc, Report, SECTIONS, SimilarityWeights, TrackFeatures,
+    find_similar, find_similar_by_work,
 };
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
@@ -34,6 +34,640 @@ fn silent_streams_have_no_search_features() {
         assert_eq!(report.metrics, Metrics::default());
         assert!(report.features().is_none());
     }
+}
+
+fn penalty(query: TrackFeatures, candidate: TrackFeatures) -> f64 {
+    let raw = query
+        .similarity(&candidate, SimilarityWeights::DISCOVERY)
+        .unwrap();
+    raw.score - query.discovery_score(&candidate).unwrap()
+}
+
+#[test]
+fn discovery_ranking_penalizes_only_short_candidates_of_longer_queries() {
+    let mut report = analyze(&pulse(220.0, 120));
+    let mut track = |seconds: u64, bpm, motion| {
+        report.frames = u64::from(report.sample_rate) * seconds;
+        report.rhythm.bpm = bpm;
+        report.texture.spectral_modulation = motion;
+        report.features().unwrap()
+    };
+    let query = track(90, Some(120.0), Some([0.2; 24]));
+    let long = track(120, Some(120.0), None);
+    let minute = track(60, None, None);
+    let short = track(30, Some(120.0), None);
+    let raw = |a: TrackFeatures, b| {
+        a.similarity(&b, SimilarityWeights::DISCOVERY)
+            .unwrap()
+            .score
+    };
+    assert_eq!(raw(query, short), raw(short, query));
+    assert_eq!(penalty(short, query), 0.0);
+    assert_eq!(penalty(minute, short), 0.0);
+    assert_eq!(penalty(query, minute), 0.0);
+    assert!((penalty(long, short) - 0.02).abs() < 1e-12);
+    assert!((penalty(query, short) - 0.005).abs() < 1e-12);
+
+    // Missing tempo on either side puts a ceiling on the relief.
+    let unknown = track(30, None, Some([0.2; 24]));
+    let no_tempo = track(90, None, Some([0.2; 24]));
+    assert!((penalty(query, unknown) - 0.0175).abs() < 1e-12);
+    assert!((penalty(no_tempo, short) - 0.0175).abs() < 1e-12);
+    let far = track(30, Some(160.0), None);
+    let similar_motion = track(30, Some(160.0), Some([0.2; 24]));
+    assert!((penalty(query, far) - 0.015).abs() < 1e-12);
+    assert!((penalty(query, similar_motion) - 0.005).abs() < 1e-12);
+    let longer = track(45, Some(160.0), None);
+    let close = track(45, Some(120.0), None);
+    assert!((penalty(query, longer) - 0.004375).abs() < 1e-12);
+    assert!((penalty(query, close) - 0.002).abs() < 1e-12);
+    let clip = track(6, Some(120.0), Some([0.2; 24]));
+    assert!((penalty(query, clip) - 0.0342).abs() < 1e-12);
+}
+
+#[test]
+fn discovery_can_recover_a_tempo_match_near_two_minutes() {
+    let mut report = analyze(&tone(440.0));
+    let mut track = |seconds: u64, bpm| {
+        report.frames = u64::from(report.sample_rate) * seconds;
+        report.rhythm.bpm = bpm;
+        report.features().unwrap()
+    };
+    let query = track(118, Some(120.0));
+    let close = track(32, Some(121.0));
+    let unknown = track(45, None);
+    let raw = |b| {
+        query
+            .similarity(&b, SimilarityWeights::DISCOVERY)
+            .unwrap()
+            .score
+    };
+    assert!(raw(close) < raw(unknown));
+    assert!(query.discovery_score(&close).unwrap() > query.discovery_score(&unknown).unwrap());
+    let transition = track(119, Some(120.0));
+    let long = track(120, Some(120.0));
+    let score = |q: &TrackFeatures| q.discovery_score(&close).unwrap();
+    assert!((score(&transition) - (score(&query) + score(&long)) / 2.0).abs() < 1e-12);
+    assert!(long.discovery_score(&close).unwrap() < long.discovery_score(&unknown).unwrap());
+}
+
+#[test]
+fn discovery_restricts_short_matches_when_the_tempo_masks_a_disagreement() {
+    let mut report = analyze(&tone(440.0));
+    report.rhythm.beat_frames.clear();
+    report.texture.onset_correlation = None;
+    let mut track = |seconds: u64, bpm, pulse, motion| {
+        report.frames = u64::from(report.sample_rate) * seconds;
+        report.rhythm.bpm = bpm;
+        report.metrics.rhythm = pulse;
+        report.texture.spectral_modulation = motion;
+        report.features().unwrap()
+    };
+    let bpm = Some(120.0);
+    let steady = Some([0.2; 24]);
+    let varied = Some([0.7; 24]);
+    let earlier = track(100, bpm, 1.0, steady);
+    let later = track(110, bpm, 1.0, steady);
+    let close = track(24, bpm, 1.0, steady);
+    let wrong_motion = track(24, bpm, 1.0, varied);
+    let wrong_pulse = track(24, bpm, 0.0, steady);
+    let no_motion = track(24, bpm, 1.0, None);
+    let no_tempo = track(24, None, 1.0, varied);
+    assert_eq!(
+        later.similarity(&close, SimilarityWeights::DISCOVERY),
+        later.similarity(&wrong_motion, SimilarityWeights::DISCOVERY)
+    );
+    assert!((penalty(earlier, wrong_motion) - 0.015552).abs() < 1e-12);
+    assert!((penalty(later, close) - 0.015552).abs() < 1e-12);
+    assert_eq!(penalty(later, no_motion), penalty(later, close));
+    for clip in [wrong_motion, wrong_pulse, no_tempo] {
+        assert!((penalty(later, clip) - 0.024).abs() < 1e-12);
+        assert_eq!(penalty(clip, later), 0.0);
+    }
+    // A moderate difference in motion alone cannot erase all the
+    // duration-based relief for very short clips.
+    let brief = track(7, bpm, 1.0, Some([0.42; 24]));
+    assert!((penalty(earlier, brief) - penalty(later, brief)).abs() < 1e-12);
+    for seconds in [30, 31, 35, 45] {
+        let longer = track(seconds, bpm, 0.0, varied);
+        assert_eq!(penalty(earlier, longer), penalty(later, longer));
+    }
+}
+
+#[test]
+fn discovery_limits_unconfirmed_clips_without_discarding_rhythm_matches() {
+    let mut report = analyze(&tone(440.0));
+    report.rhythm.beat_frames.clear();
+    report.texture.onset_correlation = None;
+    let mut track = |seconds: u64, bpm, pulse, motion| {
+        report.frames = u64::from(report.sample_rate) * seconds;
+        report.rhythm.bpm = bpm;
+        report.metrics.rhythm = pulse;
+        report.metrics.density = pulse;
+        report.texture.spectral_modulation = motion;
+        report.features().unwrap()
+    };
+    for tempo in [None, Some(120.0)] {
+        let steady = Some([0.2; 24]);
+        let varied = Some([0.7; 24]);
+        let clip = track(24, tempo, 0.8, varied);
+        let start = track(105, tempo, 1.0, steady);
+        let halfway = track(107, tempo, 1.0, steady);
+        assert!((penalty(start, clip) - 0.024).abs() < 1e-12);
+        assert!((penalty(halfway, clip) - 0.0304).abs() < 1e-12);
+        for seconds in [110, 119, 120, 210] {
+            let query = track(seconds, tempo, 1.0, steady);
+            let closer = track(24, tempo, 1.0, varied);
+            let unknown = track(24, tempo, 0.8, None);
+            assert_eq!(penalty(clip, query), 0.0);
+            assert!((penalty(query, clip) - 0.04).abs() < 1e-12);
+            assert!((penalty(query, closer) - 0.024).abs() < 1e-12);
+            assert!(penalty(query, unknown) <= 0.024 + 1e-12);
+            for (length, expected) in [(25, 0.04), (27, 0.0355), (29, 0.04 * 31.0 / 60.0)] {
+                let excerpt = track(length, tempo, 0.8, varied);
+                assert!((penalty(query, excerpt) - expected).abs() < 1e-12);
+            }
+        }
+    }
+}
+
+#[test]
+fn discovery_restores_only_the_motion_penalty_for_a_brief_dynamic_performance() {
+    let mut report = analyze(&tone(440.0));
+    report.rhythm.beat_frames.clear();
+    report.texture.onset_correlation = None;
+    report.metrics.dynamics = 0.5;
+    report.metrics.contrast = 1.0;
+    report.peak = 1.0;
+    report.rms = 0.15;
+    let mut track = |seconds: u64, pulse, motion, end| {
+        report.frames = u64::from(report.sample_rate) * seconds;
+        report.metrics.rhythm = pulse;
+        report.metrics.density = pulse;
+        report.metrics.level_contour[SECTIONS - 1] = end;
+        report.texture.spectral_modulation = Some([motion; 24]);
+        report.features().unwrap()
+    };
+    let fading = track(24, 0.8, 1.0, 0.0);
+    let cut = track(24, 0.8, 1.0, 0.5);
+    let matching = track(24, 0.8, 0.0, 0.0);
+    for (seconds, expected) in [(119, 0.04), (120, 0.04), (124, 0.032), (128, 0.024)] {
+        let query = track(seconds, 1.0, 0.0, 0.0);
+        assert!((penalty(query, fading) - expected).abs() < 1e-12);
+        assert!((penalty(query, cut) - 0.04).abs() < 1e-12);
+        assert_eq!(penalty(fading, query), 0.0);
+    }
+    let query = track(256, 1.0, 0.0, 0.0);
+    assert!((penalty(query, fading) - penalty(query, matching)).abs() < 1e-12);
+    let fragment = track(12, 0.8, 1.0, 0.0);
+    assert!((penalty(query, fragment) - 0.04).abs() < 1e-12);
+}
+
+#[test]
+fn discovery_limits_short_coverage_without_counting_multiple_gaps_twice() {
+    let mut report = analyze(&tone(440.0));
+    report.rhythm.beat_frames.clear();
+    report.texture.onset_correlation = None;
+    let mut track = |seconds: u64, peak: f32, sustain: f64, pulse, band, motion| {
+        report.frames = u64::from(report.sample_rate) * seconds;
+        report.peak = peak;
+        report.rms = f64::from(peak) * sustain;
+        report.metrics.rhythm = pulse;
+        report.metrics.density = pulse;
+        report.spectrum.band_power.fill(0.0);
+        report.spectrum.band_power[band] = 1.0;
+        report.texture.spectral_modulation = motion;
+        report.features().unwrap()
+    };
+    let measured = Some([0.0; 24]);
+    let query = track(320, 1.0, 0.25, 1.0, 2, measured);
+    let quieter = track(320, 0.25, 0.25, 1.0, 2, measured);
+    let dynamic = track(320, 1.0, 0.15, 1.0, 2, measured);
+    let different = Some([0.25; 24]);
+    let clip = track(30, 1.0, 0.2, 0.8, 2, different);
+    let other = track(30, 1.0, 0.2, 0.8, 3, different);
+    let aligned = track(30, 1.0, 0.2, 1.0, 3, different);
+    let similar_motion = track(30, 1.0, 0.2, 0.8, 3, measured);
+    let missing = track(30, 1.0, 0.2, 0.8, 3, None);
+    assert_eq!(query.discovery_score(&clip), quieter.discovery_score(&clip));
+    for (a, b) in [(query, clip), (query, other), (dynamic, other)] {
+        assert!((penalty(a, b) - 0.025).abs() < 1e-12);
+    }
+    for (a, b) in [(dynamic, clip), (query, aligned), (query, missing)] {
+        assert!((penalty(a, b) - 0.02).abs() < 1e-12);
+    }
+    assert!((penalty(query, similar_motion) - 0.02).abs() < 1e-12);
+    let longer = track(45, 1.0, 0.2, 0.8, 2, different);
+    assert!((penalty(query, longer) - 0.01).abs() < 1e-12);
+    let extended = track(480, 1.0, 0.25, 1.0, 2, measured);
+    assert!((penalty(extended, longer) - 0.015_625).abs() < 1e-12);
+    let minute = track(60, 1.0, 0.2, 0.8, 2, measured);
+    assert_eq!(penalty(query, minute), 0.0);
+}
+
+#[test]
+fn discovery_checks_the_envelope_of_a_high_scoring_excerpt() {
+    let mut report = analyze(&tone(440.0));
+    report.rhythm.bpm = None;
+    report.rhythm.beat_frames.clear();
+    report.metrics.contrast = 0.0;
+    report.texture.onset_correlation = None;
+    report.texture.mfcc_correlations = None;
+    let mut track = |seconds: u64, pulse, mean: Option<f32>, motion| {
+        report.frames = u64::from(report.sample_rate) * seconds;
+        report.metrics.rhythm = pulse;
+        report.metrics.density = pulse;
+        report.texture.mfcc =
+            mean.map(|m| Mfcc::from_stats([m; MFCC_COUNT], [0.0; MFCC_COUNT]).unwrap());
+        report.texture.spectral_modulation = motion;
+        report.features().unwrap()
+    };
+    let measured = Some([0.0; 24]);
+    let different = Some([0.25; 24]);
+    let clip = track(30, 0.8, Some(5.0), different);
+    let query = track(240, 1.0, Some(0.0), measured);
+    let raw = query
+        .similarity(&clip, SimilarityWeights::DISCOVERY)
+        .unwrap();
+    assert!(raw.score >= 0.8);
+    assert_eq!(clip.discovery_score(&query), Some(raw.score));
+    // A 30 s candidate starts to lose extra credit after 120 + 1.5 * 30 s.
+    for (duration, expected) in [(165, 0.02), (180, 0.03), (195, 0.04)] {
+        let q = track(duration, 1.0, Some(0.0), measured);
+        assert!((penalty(q, clip) - expected).abs() < 1e-12);
+    }
+    for candidate in [
+        track(30, 0.8, Some(0.0), different),
+        track(30, 0.8, Some(5.0), measured),
+        track(30, 0.8, None, different),
+        track(30, 0.8, Some(5.0), None),
+        track(30, 1.0, Some(5.0), different),
+    ] {
+        assert!((penalty(query, candidate) - 0.02).abs() < 1e-12);
+    }
+    let halfway = track(40, 0.8, Some(5.0), different);
+    let base = 0.04_f64 * (1.0 - 40.0 / 60.0);
+    assert!((penalty(query, halfway) - base.midpoint(0.04)).abs() < 1e-12);
+    let longer = track(48, 0.8, Some(5.0), different);
+    assert!((penalty(query, longer) - 0.008).abs() < 1e-12);
+}
+
+#[test]
+fn discovery_needs_tempo_and_rhythm_to_support_a_fade_across_envelopes() {
+    let mut report = analyze(&tone(440.0));
+    report.rhythm.beat_frames.clear();
+    report.metrics.contrast = 0.9;
+    report.metrics.dynamics = 0.5;
+    report.texture.onset_correlation = None;
+    report.texture.mfcc_correlations = None;
+    let mut track = |seconds: u64, mean, motion, bpm, pulse, tail| {
+        report.frames = u64::from(report.sample_rate) * seconds;
+        report.rhythm.bpm = bpm;
+        report.metrics.rhythm = pulse;
+        report.metrics.density = pulse;
+        report.metrics.level_contour[SECTIONS - 1] = tail;
+        report.texture.mfcc = Mfcc::from_stats([mean; MFCC_COUNT], [0.0; MFCC_COUNT]);
+        report.texture.spectral_modulation = Some([motion; 24]);
+        report.features().unwrap()
+    };
+    let tempo = Some(120.0);
+    let query = track(240, 0.0, 0.0, tempo, 1.0, 0.0);
+    let fading = track(30, 5.0, 0.25, tempo, 0.8, 0.0);
+    assert!((penalty(query, fading) - 0.02).abs() < 1e-12);
+    for clip in [
+        track(30, 5.0, 0.25, None, 0.8, 0.0),
+        track(30, 5.0, 0.25, Some(90.0), 0.8, 0.0),
+        track(30, 5.0, 0.25, tempo, 0.65, 0.0),
+        track(30, 5.0, 0.25, tempo, 0.8, 0.1),
+    ] {
+        assert!((penalty(query, clip) - 0.04).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn discovery_limits_fragments_shorter_than_both_twelve_seconds_and_a_section() {
+    let mut report = analyze(&tone(440.0));
+    report.rhythm.beat_frames.clear();
+    report.rms = f64::from(report.peak) * 0.15;
+    report.texture.onset_correlation = None;
+    let mut track = |seconds: u64, pulse, motion| {
+        report.frames = u64::from(report.sample_rate) * seconds;
+        report.metrics.rhythm = pulse;
+        report.metrics.density = pulse;
+        report.texture.spectral_modulation = motion;
+        report.features().unwrap()
+    };
+    let measured = Some([0.0; 24]);
+    let shorter = track(128, 1.0, measured);
+    let longer = track(256, 1.0, measured);
+    let clip = track(9, 0.8, measured);
+    let base = 0.04 * (1.0 - 9.0 / 60.0);
+    assert!((penalty(shorter, clip) - base).abs() < 1e-12);
+    assert!((penalty(longer, clip) - 0.04).abs() < 1e-12);
+    assert!((penalty(longer, track(9, 0.8, None)) - base).abs() < 1e-12);
+    assert!((penalty(longer, track(9, 1.0, measured)) - base).abs() < 1e-12);
+    assert!((penalty(longer, track(12, 0.8, measured)) - 0.032).abs() < 1e-12);
+}
+
+#[test]
+fn discovery_can_promote_a_longer_recording_with_a_similar_dynamic_profile() {
+    let mut report = analyze(&tone(440.0));
+    report.rhythm = sonorill::Rhythm::default();
+    report.texture.onset_correlation = None;
+    report.metrics.contrast = 0.0;
+    report.texture.spectral_change = Some([0.02; 24]);
+    report.texture.spectral_modulation = Some([0.25; 24]);
+    let mut track = |seconds: u64, peak: f32, sustain: f64, rhythm| {
+        report.frames = seconds * u64::from(report.sample_rate);
+        report.peak = peak;
+        report.rms = sustain * f64::from(peak);
+        report.metrics.rhythm = rhythm;
+        report.metrics.density = rhythm;
+        report.features().unwrap()
+    };
+    let query = track(128, 1.0, 0.25, 1.0);
+    let candidate = track(64, 1.0, 0.25, 0.76);
+    let closer_pulse = track(64, 1.0, 0.40, 0.80);
+    let raw = |b| {
+        query
+            .similarity(b, SimilarityWeights::DISCOVERY)
+            .unwrap()
+            .score
+    };
+    let score = |b| query.discovery_score(b).unwrap();
+    assert!(raw(&closer_pulse) > raw(&candidate));
+    assert!(score(&closer_pulse) < score(&candidate));
+    assert_eq!(score(&closer_pulse), raw(&closer_pulse));
+    let quieter = track(64, 0.5, 0.25, 0.76);
+    assert_eq!(score(&candidate), score(&quieter));
+    assert_eq!(candidate.discovery_score(&query), Some(raw(&candidate)));
+    assert!((score(&candidate) - raw(&candidate) - (1.0 - raw(&candidate)) / 4.0).abs() < 1e-12);
+    assert_eq!(score(&query), raw(&query));
+
+    let partial = track(124, 1.0, 0.25, 1.0);
+    let shorter = track(62, 1.0, 0.25, 0.76);
+    assert!((penalty(partial, shorter) - penalty(query, candidate) / 4.0).abs() < 1e-12);
+    assert_eq!(penalty(track(120, 1.0, 0.25, 1.0), candidate), 0.0);
+    assert_eq!(penalty(query, track(60, 1.0, 0.25, 0.76)), 0.0);
+}
+
+#[test]
+fn discovery_requires_both_average_and_intermittent_band_motion_for_a_boost() {
+    let mut report = analyze(&tone(440.0));
+    report.frames = 180 * u64::from(report.sample_rate);
+    report.rhythm = sonorill::Rhythm::default();
+    report.metrics.contrast = 0.0;
+    report.texture.onset_correlation = None;
+    let mut track = |pulse, change: Option<f64>, modulation: Option<f64>| {
+        report.metrics.rhythm = pulse;
+        report.metrics.density = pulse;
+        report.metrics.dynamics = pulse;
+        report.texture.spectral_change = change.map(|x| [x; 24]);
+        report.texture.spectral_modulation = modulation.map(|x| [x; 24]);
+        report.features().unwrap()
+    };
+    let query = track(1.0, Some(0.02), Some(0.25));
+    let matching = track(0.0, Some(0.02), Some(0.25));
+    assert!((penalty(query, matching) + 0.04).abs() < 1e-12);
+    let partial = track(0.0, Some(0.025), Some(0.40));
+    // Relative change and modulation contribute 0.8 and 0.5 respectively.
+    assert!((penalty(query, partial) + 0.04 * 0.4_f64.sqrt()).abs() < 1e-12);
+    for other in [
+        track(0.0, None, Some(0.25)),
+        track(0.0, Some(0.02), None),
+        track(0.0, Some(0.04), Some(0.25)),
+        track(0.0, Some(0.02), Some(0.50)),
+    ] {
+        assert_eq!(penalty(query, other), 0.0);
+        assert_eq!(penalty(other, query), 0.0);
+    }
+}
+
+// A fixed performance with independently adjustable pulse strength.
+// No recording identifiers or waveform samples enter the ranking.
+fn edition(strength: f64) -> Report {
+    let mut report = analyze(&tone(440.0));
+    report.frames = 180 * u64::from(report.sample_rate);
+    report.rhythm.bpm = Some(120.0);
+    report.rhythm.beat_frames = (0..360)
+        .map(|i| i * u64::from(report.sample_rate) / 2)
+        .collect();
+    report.metrics.rhythm = strength;
+    report.metrics.density = strength;
+    report.metrics.contrast = 0.5;
+    report.metrics.level_contour = std::array::from_fn(|i| if i % 2 == 0 { 1.0 } else { 0.5 });
+    report.texture.onset_correlation = None;
+    report.texture.spectral_change = Some([0.02; 24]);
+    report.texture.spectral_modulation = Some([0.25; 24]);
+    report.tonality.chroma = [0.0; 12];
+    report.tonality.chroma[0] = 1.0;
+    report
+}
+
+#[test]
+fn discovery_recognizes_aligned_editions_without_stacking_bonuses() {
+    let query = edition(1.0).features().unwrap();
+    let mut other = edition(0.0);
+    let version = other.features().unwrap();
+    other.tonality.chroma.rotate_left(1);
+    let unrelated = other.features().unwrap();
+    other.metrics.rhythm = 0.5;
+    other.metrics.density = 0.5;
+    let closer_pulse = other.features().unwrap();
+    let raw = |b| {
+        query
+            .similarity(b, SimilarityWeights::DISCOVERY)
+            .unwrap()
+            .score
+    };
+    let score = |b| query.discovery_score(b).unwrap();
+
+    assert_eq!(raw(&version), raw(&unrelated));
+    assert!(raw(&version) < raw(&closer_pulse));
+    assert!(score(&version) > score(&closer_pulse));
+    let gap = 1.0 - raw(&version);
+    assert!((score(&version) - raw(&version) - 0.75 * gap).abs() < 1e-12);
+    assert!((score(&unrelated) - raw(&unrelated) - 0.25 * gap).abs() < 1e-12);
+    assert_eq!(version.discovery_score(&query), Some(score(&version)));
+    assert_eq!(score(&query), raw(&query));
+}
+
+#[test]
+fn discovery_requires_pitch_contrast_level_motion_and_observed_beats() {
+    let query = edition(1.0).features().unwrap();
+    let mut candidate = edition(0.0);
+    // Disable the separate timbre bonus to isolate version evidence.
+    candidate.texture.spectral_modulation = None;
+    let gain = |r: &Report| -penalty(query, r.features().unwrap());
+    assert!(gain(&candidate) > 0.04);
+    let chroma = candidate.tonality.chroma;
+    for flat in [[0.0; 12], [1.0 / 12.0; 12]] {
+        candidate.tonality.chroma = flat;
+        assert_eq!(gain(&candidate), 0.0);
+    }
+    candidate.tonality.chroma = chroma;
+    let levels = candidate.metrics.level_contour;
+    candidate.metrics.level_contour.reverse();
+    assert_eq!(gain(&candidate), 0.0);
+    candidate.metrics.level_contour.fill(1.0);
+    assert_eq!(gain(&candidate), 0.0);
+    candidate.metrics.level_contour = levels;
+    candidate.rhythm.bpm = None;
+    assert_eq!(gain(&candidate), 0.0);
+    candidate.rhythm.bpm = Some(125.0);
+    assert_eq!(gain(&candidate), 0.0);
+    candidate.rhythm.bpm = Some(120.0);
+    candidate.rhythm.beat_frames.truncate(352);
+    assert_eq!(gain(&candidate), 0.0);
+    candidate.rhythm.beat_frames.clear();
+    assert_eq!(gain(&candidate), 0.0);
+}
+
+#[test]
+fn discovery_caps_version_credit_and_rejects_shared_tiny_fluctuations() {
+    let mut a = edition(1.0);
+    let mut b = edition(0.0);
+    // Force distinct timbres so the absolute cap binds before the gap to 1.0.
+    a.spectrum.band_power.fill(0.0);
+    a.spectrum.band_power[1] = 1.0;
+    b.spectrum.band_power.fill(0.0);
+    b.spectrum.band_power[3] = 1.0;
+    b.texture.mfcc = None;
+    b.texture.spectral_change = None;
+    let gain = |a: &Report, b: &Report| -penalty(a.features().unwrap(), b.features().unwrap());
+    assert!((gain(&a, &b) - 0.12).abs() < 1e-12);
+    assert_eq!(gain(&a, &b), gain(&b, &a));
+
+    // A tiny common ripple would have perfect normalized correlation.
+    let levels = a.metrics.level_contour;
+    for track in [&mut a, &mut b] {
+        track.metrics.level_contour = levels.map(|x| 0.5 + 0.001 * x);
+    }
+    assert_eq!(gain(&a, &b), 0.0);
+    for track in [&mut a, &mut b] {
+        track.metrics.level_contour = levels;
+        track.tonality.chroma.fill(1.0 / 12.0);
+        track.tonality.chroma[0] += 0.001;
+        track.tonality.chroma[1] -= 0.001;
+    }
+    assert_eq!(gain(&a, &b), 0.0);
+}
+
+#[test]
+fn discovery_version_evidence_fades_on_both_sides_of_a_duration_match() {
+    let mut a = edition(1.0);
+    let mut b = edition(0.0);
+    b.texture.spectral_change = None;
+    for seconds in [180, 122, 121, 120, 119] {
+        let frames = seconds * u64::from(a.sample_rate);
+        a.frames = frames;
+        b.frames = frames;
+        a.rhythm.beat_frames.retain(|&n| n < frames);
+        b.rhythm.beat_frames.retain(|&n| n < frames);
+        let query = a.features().unwrap();
+        for gap in [0, 250, 500, 750, 1000, 1250] {
+            b.frames = frames + gap * u64::from(b.sample_rate) / 1000;
+            let other = b.features().unwrap();
+            let score = query
+                .similarity(&other, SimilarityWeights::DISCOVERY)
+                .unwrap()
+                .score;
+            let span = ((seconds as f64 - 120.0) / 2.0).clamp(0.0, 1.0);
+            let timing = (2.0 - gap as f64 / 500.0).clamp(0.0, 1.0);
+            let expected = (0.75 * (1.0 - score)).min(0.12) * span * timing;
+            assert!((penalty(query, other) + expected).abs() < 1e-12);
+            assert_eq!(penalty(query, other), penalty(other, query));
+        }
+    }
+}
+
+#[test]
+fn discovery_adjustment_varies_continuously_with_duration_for_fixed_features() {
+    let mut report = analyze(&tone(440.0));
+    let rate = u64::from(report.sample_rate);
+    report.rhythm.beat_frames.clear();
+    report.texture.onset_correlation = None;
+    report.metrics.dynamics = 0.5;
+    report.metrics.contrast = 1.0;
+    report.metrics.level_contour[SECTIONS - 1] = 0.0;
+    let mut track = |frames, sustain: f64, pulse, motion| {
+        report.frames = frames;
+        report.rms = sustain * f64::from(report.peak);
+        report.metrics.rhythm = pulse;
+        report.metrics.density = pulse;
+        report.texture.spectral_modulation = Some([motion; 24]);
+        report.features().unwrap()
+    };
+    for (sustain, motion) in [(0.15, 1.0), (0.2, 0.25), (0.3, 0.0)] {
+        for seconds in [120, 128, 192, 256, 320, 480, 640] {
+            let n = seconds * rate;
+            let before = track(n - 1, sustain, 1.0, 0.0);
+            let query = track(n, sustain, 1.0, 0.0);
+            let after = track(n + 1, sustain, 1.0, 0.0);
+            let mut last = 0.04;
+            for d in 1..=65 {
+                let frames = d * rate;
+                for k in [frames - 1, frames, frames + 1] {
+                    let candidate = track(k, 0.15, 0.8, motion);
+                    let loss = penalty(query, candidate);
+                    assert!(loss.abs() <= 0.04 + 1e-12 && loss <= last + 1e-12);
+                    if k <= 60 * rate {
+                        assert!(loss >= 0.0);
+                    } else {
+                        assert!(loss <= 0.0);
+                    }
+                    assert!((loss - penalty(before, candidate)).abs() < 1e-5);
+                    assert!((loss - penalty(after, candidate)).abs() < 1e-5);
+                    if k >= frames {
+                        assert!((loss - last).abs() < 1e-5);
+                    }
+                    last = loss;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn discovery_requires_both_rhythm_and_structure_to_confirm_a_moderate_gap() {
+    let mut report = analyze(&tone(440.0));
+    report.rhythm.beat_frames.clear();
+    report.texture.onset_correlation = None;
+    let mut track = |seconds: u64, pulse, dynamics, motion| {
+        report.frames = u64::from(report.sample_rate) * seconds;
+        report.metrics.rhythm = pulse;
+        report.metrics.density = pulse;
+        report.metrics.dynamics = dynamics;
+        report.texture.spectral_modulation = Some([motion; 24]);
+        report.features().unwrap()
+    };
+    let query = track(120, 1.0, 0.0, 0.0);
+    // A band score of 0.575 is halfway across the transition.
+    let motion = (1.0 / 0.575 - 1.0) / 4.0;
+    let rhythm_only = track(24, 0.6, 0.0, motion);
+    let structure_only = track(24, 0.8, 1.0, motion);
+    let both = track(24, 0.6, 1.0, motion);
+    assert!((penalty(query, rhythm_only) - 0.024).abs() < 1e-12);
+    assert!((penalty(query, structure_only) - 0.024).abs() < 1e-12);
+    assert!((penalty(query, both) - 0.032).abs() < 1e-12);
+}
+
+#[test]
+fn discovery_fades_brief_clips_earlier_than_longer_matches() {
+    let mut report = analyze(&tone(440.0));
+    let mut track = |seconds: u64| {
+        report.frames = u64::from(report.sample_rate) * seconds;
+        report.rhythm.bpm = Some(120.0);
+        report.features().unwrap()
+    };
+    let early = track(115);
+    let late = track(118);
+    let end = track(120);
+    let brief = track(20);
+    let longer = track(25);
+    let expected = 0.4 * penalty(early, brief) + 0.6 * penalty(end, brief);
+    assert!((penalty(late, brief) - expected).abs() < 1e-12);
+    assert_eq!(penalty(late, longer), penalty(early, longer));
 }
 
 #[test]

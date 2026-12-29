@@ -18,6 +18,7 @@ const INTERVAL_BINS: usize = 4 * STEPS_PER_BEAT;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TrackFeatures {
     duration: f64,
+    sustain: f64,
     metrics: Metrics,
     change: Option<[f64; BANDS]>,
     modulation: Option<[f64; BANDS]>,
@@ -52,6 +53,7 @@ impl Report {
                 .map_or(0.0, |v| v.iter().map(|x| x.abs()).sum());
             TrackFeatures {
                 duration: self.duration_seconds(),
+                sustain: self.rms / f64::from(self.peak),
                 metrics: self.metrics,
                 change: self.texture.spectral_change,
                 modulation: self.texture.spectral_modulation,
@@ -434,6 +436,15 @@ impl TrackFeatures {
         }
     }
 
+    // Compare relative changes in each band. Intermittent high-frequency
+    // sounds can distinguish mixes even when the bass dominates.
+    fn modulation_similarity(&self, other: &Self) -> Option<f64> {
+        let left = self.modulation.as_ref()?;
+        let right = other.modulation.as_ref()?;
+        let error: f64 = left.iter().zip(right).map(|(l, r)| (l - r).powi(2)).sum();
+        Some((1.0 + 4.0 * (error / left.len() as f64).sqrt()).recip())
+    }
+
     fn timbre(&self, other: &Self, shorter: f64, longer: f64, context: f64) -> f64 {
         let spectral = self.spectral_balance(other, shorter, longer);
         let (Some(x), Some(y)) = (&self.mfcc, &other.mfcc) else {
@@ -449,29 +460,286 @@ impl TrackFeatures {
             return brief();
         };
         let full = 0.125 * spectral + 0.5 * x.envelope_similarity(y) + 0.375 * a.similarity(b);
-        let full = match (&self.modulation, &other.modulation) {
-            (Some(left), Some(right)) => {
-                // Compare relative changes in each band. An intermittent
-                // high-frequency sound can distinguish otherwise similar
-                // spectra even when the bass carries most of the power.
-                let squared = left
-                    .iter()
-                    .zip(right)
-                    .map(|(u, v)| (u - v).powi(2))
-                    .sum::<f64>();
-                let rms = (squared / BANDS as f64).sqrt();
-                let modulation = (1.0 + 4.0 * rms).recip();
-                // One intermittent band must not overrule the spectrum
-                // and envelope. Limit the change in timbre to 3/128.
-                full + 0.375 * (modulation - full).clamp(-0.0625, 0.0625)
-            }
-            _ => full,
+        // One intermittent band must not overrule the spectrum
+        // and envelope. Limit the change in timbre to 3/128.
+        let full = match self.modulation_similarity(other) {
+            Some(modulation) => full + 0.375 * (modulation - full).clamp(-0.0625, 0.0625),
+            None => full,
         };
         if context == 1.0 {
             return full;
         }
         let short = brief();
         short + context * (full - short)
+    }
+
+    /// Rank `candidate` for this query using [SimilarityWeights::DISCOVERY].
+    ///
+    /// For queries longer than a minute, reduce the score of candidates
+    /// shorter than a minute by up to 0.04. For queries under two minutes,
+    /// close tempos or similar band modulation can soften the penalty when
+    /// both tempos are available. Near two minutes, a strong mismatch
+    /// in rhythm or band modulation limits this relief. For queries over
+    /// 105 seconds, clips shorter than 29 seconds can lose more of their
+    /// score within the same 0.04 limit when band motion differs. A close
+    /// rhythm match protects a clip from that extra penalty.
+    ///
+    /// Past two minutes, a dynamic clip ending quietly can recover some
+    /// or all of the extra motion penalty. Very brief clips can lose
+    /// more when the query has a high RMS-to-peak ratio or their band
+    /// powers differ. A close match in band motion helps once a clip
+    /// spans more than one of the query's 16 sections. Fragments shorter
+    /// than both 12 seconds and one section get less credit for coverage.
+    /// For clips under 48 seconds, a high score can also be discounted
+    /// when both MFCC envelopes are available and differ substantially.
+    /// This check starts when the query exceeds two minutes plus 1.5
+    /// times the clip length. Strongly matching band motion or a fade
+    /// backed by tempo and rhythm can soften this discount. All of these
+    /// adjustments require band modulation on both tracks and spare close
+    /// rhythm matches. The strongest discount applies within the 0.04 limit.
+    ///
+    /// For a query over two minutes and a candidate over one minute,
+    /// similar timbre and RMS-to-peak ratios can raise the score by up
+    /// to 0.04 if both mean spectral change and band modulation agree.
+    /// The boost fades in over the next eight and four seconds respectively
+    /// and can close at most a quarter of the gap to a perfect score.
+    /// Missing change or modulation measurements disable this timbre boost.
+    ///
+    /// Two tracks over two minutes and less than one second apart in
+    /// length can also match as alternate versions. This requires close
+    /// tempos, similar beat coverage and structure, and agreement in both
+    /// the centered chroma profiles and the changes in section levels.
+    /// The larger boost wins. Version evidence can add up to 0.12 and
+    /// close at most three quarters of the gap to 1.0. Missing tempo,
+    /// sparse beats or a flat pitch or level profile disable this boost.
+    ///
+    /// The result is directional. Score all candidates before taking the
+    /// best matches. [Self::similarity] and [find_similar] remain symmetric
+    /// in their pairwise scores and do not apply this adjustment.
+    ///
+    /// ```
+    /// use sonorill::TrackFeatures;
+    /// use std::collections::BTreeMap;
+    ///
+    /// fn suggestions(tracks: &BTreeMap<u32, TrackFeatures>, source: u32) -> Vec<(u32, f64)> {
+    ///     let Some(query) = tracks.get(&source) else { return Vec::new() };
+    ///     let mut hits: Vec<_> = tracks.iter()
+    ///         .filter(|(id, _)| **id != source)
+    ///         .filter_map(|(&id, candidate)| Some((id, query.discovery_score(candidate)?)))
+    ///         .collect();
+    ///     // A stable sort keeps ascending IDs on ties.
+    ///     hits.sort_by(|a, b| b.1.total_cmp(&a.1));
+    ///     hits.truncate(5);
+    ///     hits
+    /// }
+    /// ```
+    pub fn discovery_score(&self, candidate: &Self) -> Option<f64> {
+        let comparison = self.similarity(candidate, SimilarityWeights::DISCOVERY)?;
+        if candidate.duration >= MINUTE {
+            let sound = self.long_track_bonus(candidate, &comparison);
+            let version = self.version_bonus(candidate, &comparison);
+            return Some(comparison.score + sound.max(version));
+        }
+        if self.duration <= MINUTE {
+            return Some(comparison.score);
+        }
+        let motion = self.modulation_similarity(candidate);
+        let penalty = duration_penalty(&comparison, self.duration, candidate.duration, motion);
+        let adjusted = self.long_query_penalty(candidate, &comparison, motion, penalty);
+        Some((comparison.score - adjusted).max(0.0))
+    }
+
+    // Treat matching editions as independent evidence. A different mix can
+    // change the spectrum and the RMS-to-peak ratio without changing the piece.
+    fn version_bonus(&self, other: &Self, comparison: &Similarity) -> f64 {
+        let shorter = self.duration.min(other.duration);
+        let gap = (self.duration - other.duration).abs();
+        if shorter <= 2.0 * MINUTE || gap >= 1.0 || comparison.structure <= 0.875 {
+            return 0.0;
+        }
+        let Some(tempo) = comparison.tempo else {
+            return 0.0;
+        };
+        let (Some(a), Some(b)) = (&self.chroma, &other.chroma) else {
+            return 0.0;
+        };
+        // A small tempo discrepancy matters more over a long performance.
+        // Also compare how much of each recording the detected beats cover.
+        let left = self.beat_seconds();
+        let right = other.beat_seconds();
+        let coverage = (left / self.duration).min(right / other.duration);
+        let drift = (2.0 * gap)
+            .max(shorter * (1.0 - tempo))
+            .max(0.5 * (left - right).abs());
+        if drift >= 2.0 || coverage <= 0.5 {
+            return 0.0;
+        }
+
+        // Remove the uniform chroma component. Compare signed changes
+        // between consecutive sections, so a shared loud baseline cannot win.
+        let mean_a = a.iter().sum::<f64>() / a.len() as f64;
+        let mean_b = b.iter().sum::<f64>() / b.len() as f64;
+        let pitch = profile_agreement(a.iter().zip(b).map(|(x, y)| (x - mean_a, y - mean_b)));
+        let movement = profile_agreement(
+            self.metrics
+                .level_contour
+                .windows(2)
+                .zip(other.metrics.level_contour.windows(2))
+                .map(|(x, y)| (x[1] - x[0], y[1] - y[0])),
+        );
+        let pattern = ((pitch * movement - 0.375) / 0.125).clamp(0.0, 1.0);
+        let structure = ((comparison.structure - 0.875) / 0.0625).min(1.0);
+        let span = ((shorter - 2.0 * MINUTE) / 2.0).min(1.0);
+        let timing = (2.0 - drift).min(1.0) * ((coverage - 0.5) * 4.0).min(1.0);
+        let headroom = MAX_VERSION_BONUS.min(0.75 * (1.0 - comparison.score));
+        headroom * span * timing * structure * pattern
+    }
+
+    fn beat_seconds(&self) -> f64 {
+        self.bpm
+            .map_or(0.0, |bpm| self.beat_count as f64 * 60.0 / bpm)
+    }
+
+    // Compare two kinds of motion in the same bands. The mean absolute
+    // change can be alike even when intermittent attacks differ greatly.
+    fn long_track_bonus(&self, candidate: &Self, comparison: &Similarity) -> f64 {
+        if self.duration <= 2.0 * MINUTE
+            || candidate.duration <= MINUTE
+            || comparison.timbre <= 0.75
+        {
+            return 0.0;
+        }
+        // RMS relative to peak is unchanged by a uniform gain adjustment.
+        let gap = (self.sustain - candidate.sustain).abs();
+        if !gap.is_finite() || gap >= 0.10 {
+            return 0.0;
+        }
+        let (Some(left), Some(right)) = (&self.change, &candidate.change) else {
+            return 0.0;
+        };
+        let Some(motion) = self.modulation_similarity(candidate).filter(|m| *m > 0.50) else {
+            return 0.0;
+        };
+        let modulation = ((motion - 0.50) * 4.0).min(1.0);
+        // Keep near-empty bands from dominating the relative difference.
+        let distance: f64 = left
+            .iter()
+            .zip(right)
+            .map(|(a, b)| (a - b).abs() / (a.abs() + b.abs() + 0.005))
+            .sum();
+        let change = (2.0 - 12.0 * (distance / left.len() as f64)).clamp(0.0, 1.0);
+        let sustain = 1.0 - (10.0 * gap).powi(2);
+        let timbre = ((comparison.timbre - 0.75) * 8.0).min(1.0);
+        let support = sustain * timbre * (modulation * change).sqrt();
+
+        // Fade in on both duration boundaries. Preserve the separation of near-perfect matches.
+        let span =
+            long_query_weight(self.duration) * ((candidate.duration - MINUTE) / 4.0).min(1.0);
+        let headroom = MAX_DURATION_ADJUSTMENT.min(0.25 * (1.0 - comparison.score));
+        headroom * span * support
+    }
+
+    fn long_query_penalty(
+        &self,
+        candidate: &Self,
+        comparison: &Similarity,
+        motion: Option<f64>,
+        penalty: f64,
+    ) -> f64 {
+        let Some(motion) = motion else {
+            return penalty;
+        };
+        let query = self.duration;
+        let duration = candidate.duration;
+        let pulse_gap = rhythm_gap(comparison.rhythm);
+        if query <= 2.0 * MINUTE || pulse_gap == 0.0 {
+            return penalty;
+        }
+
+        // Count how many query sections the candidate could cover.
+        // Introduce the adjustment gradually after the two-minute mark.
+        let sections = SECTIONS as f64 * duration / query;
+        let phase = long_query_weight(query);
+        // Fade the short-coverage penalty over 12–24 seconds or
+        // one to two query sections, whichever interval is longer.
+        let length = duration / 12.0;
+        let brief = (2.0 - sections.min(length)).clamp(0.0, 1.0).powi(2);
+        // A fragment can move up when other short clips move down.
+        // Release this safeguard as it approaches 12 s or one section.
+        let fragment = ((1.0 - sections.max(length)) / 0.25).clamp(0.0, 1.0);
+        // Give band motion more weight as the clip spans 1–1.5 query
+        // sections. Require a stronger match to discount an envelope gap.
+        let motion = motion_match(motion);
+        let aligned = motion * ((sections - 1.0) / 0.5).clamp(0.0, 1.0);
+        let mismatch = self.envelope_mismatch(candidate, comparison, motion * aligned);
+        let extra = fragment.max(mismatch);
+        let basic = base_penalty(duration);
+        if brief == 0.0 && penalty <= basic && extra == 0.0 {
+            return penalty;
+        }
+
+        let sustain = ((self.sustain - 0.175) / 0.075).clamp(0.0, 1.0);
+        let gap = 0.5 * distance(&self.bands, &candidate.bands);
+        let band_gap = ((gap - 0.25) / 0.10).clamp(0.0, 1.0);
+        let risk = sustain.max(band_gap);
+
+        // The decay at the end of a brief performance can dominate its
+        // band motion. Only refund the extra motion penalty, never the base.
+        let mut adjusted = penalty;
+        if penalty > basic {
+            let coverage = ((sections - 0.75) / 0.5).clamp(0.0, 1.0);
+            let support =
+                self.fade_support(candidate) * coverage * (2.0 - 4.0 * risk).clamp(0.0, 1.0);
+            adjusted -= (penalty - basic) * phase * support;
+        }
+
+        // Taper the short-coverage adjustment over 30–60 seconds.
+        let taper = 1.0 - (duration / 30.0 - 1.0).max(0.0).powi(2);
+        let weight = phase * brief * taper * (1.0 - aligned) * risk * pulse_gap;
+        // Spend the remaining budget once, even if several cues agree.
+        let weight = weight.max(phase * pulse_gap * extra);
+        adjusted + (MAX_DURATION_ADJUSTMENT - adjusted) * weight
+    }
+
+    // Short excerpts get a light MFCC weight in timbre(). Cross-check
+    // high scores against the envelope when the query is much longer.
+    fn envelope_mismatch(
+        &self,
+        candidate: &Self,
+        comparison: &Similarity,
+        motion_support: f64,
+    ) -> f64 {
+        let duration = candidate.duration;
+        let margin = self.duration - 2.0 * MINUTE - 1.5 * duration;
+        let seconds_per_section = duration / SECTIONS as f64;
+        if seconds_per_section >= 3.0 || margin <= 0.0 || comparison.score <= 0.75 {
+            return 0.0;
+        }
+        let (Some(x), Some(y)) = (&self.mfcc, &candidate.mfcc) else {
+            return 0.0;
+        };
+        let gap = ((0.625 - x.envelope_similarity(y)) / 0.125).clamp(0.0, 1.0);
+        let high = ((comparison.score - 0.75) / 0.05).min(1.0);
+        let short = (3.0 - seconds_per_section).min(1.0);
+
+        // As the regular timbre comparison gains context (2 s per
+        // section), release this check. A fade needs both a close tempo
+        // and compatible rhythm to support a different envelope.
+        let pace = comparison.tempo.map_or(0.0, tempo_match);
+        let rhythm = ((comparison.rhythm - 0.65) / 0.05).clamp(0.0, 1.0);
+        let fade = (2.0 * self.fade_support(candidate)).min(1.0);
+        let support = motion_support.max(pace * rhythm * fade);
+        (margin / 30.0).min(1.0) * short * gap * high * (1.0 - support)
+    }
+
+    fn fade_support(&self, candidate: &Self) -> f64 {
+        let contrast = ((self.metrics.contrast - 0.70) / 0.10).clamp(0.0, 1.0);
+        let tail = ((0.05 - candidate.metrics.level_contour[SECTIONS - 1]) / 0.04).clamp(0.0, 1.0);
+        let dynamics =
+            ((self.metrics.dynamics.min(candidate.metrics.dynamics) - 0.25) / 0.10).clamp(0.0, 1.0);
+        let bass =
+            ((0.125 - (self.metrics.bass - candidate.metrics.bass).abs()) / 0.05).clamp(0.0, 1.0);
+        contrast * tail * dynamics * bass
     }
 
     /// Compare two tracks. Returns None if every weighted component is unavailable
@@ -544,6 +812,142 @@ impl TrackFeatures {
     }
 }
 
+const MINUTE: f64 = 60.0;
+const MAX_DURATION_ADJUSTMENT: f64 = 0.04;
+const MAX_VERSION_BONUS: f64 = 0.12;
+
+// Twice the dot product divided by the combined energy. The floor keeps
+// tiny fluctuations around a constant profile from looking like a match.
+fn profile_agreement(pairs: impl Iterator<Item = (f64, f64)>) -> f64 {
+    let (mut dot, mut power) = (0.0, 0.0);
+    for (x, y) in pairs {
+        dot += x * y;
+        power += x * x + y * y;
+    }
+    (2.0 * dot / power.max(1.0 / 128.0)).clamp(0.0, 1.0)
+}
+
+fn long_query_weight(seconds: f64) -> f64 {
+    ((seconds - 2.0 * MINUTE) / 8.0).clamp(0.0, 1.0)
+}
+
+fn base_penalty(candidate_seconds: f64) -> f64 {
+    MAX_DURATION_ADJUSTMENT * (1.0 - candidate_seconds / MINUTE)
+}
+
+fn rhythm_gap(rhythm: f64) -> f64 {
+    ((0.90 - rhythm) / 0.025).clamp(0.0, 1.0)
+}
+
+fn tempo_match(tempo: f64) -> f64 {
+    (2.0 - 24.0 * (1.0 - tempo)).clamp(0.0, 1.0)
+}
+
+fn motion_match(motion: f64) -> f64 {
+    ((motion - 0.70) / 0.05).clamp(0.0, 1.0)
+}
+
+fn duration_penalty(
+    comparison: &Similarity,
+    query_seconds: f64,
+    candidate_seconds: f64,
+    motion: Option<f64>,
+) -> f64 {
+    const CLIP_LIMIT: f64 = 29.0;
+    const LATE_QUERY: f64 = 105.0;
+
+    let minute_query = query_seconds < 2.0 * MINUTE;
+    let check_clip = query_seconds > LATE_QUERY && candidate_seconds < CLIP_LIMIT;
+
+    let mut penalty = base_penalty(candidate_seconds);
+    if minute_query {
+        penalty = minute_penalty(
+            comparison,
+            query_seconds,
+            candidate_seconds,
+            motion,
+            penalty,
+        );
+    }
+    // A short clip may still outrank a full track after all relief is gone.
+    // Use only the unused part of the same 0.04 budget. Keep this check
+    // past two minutes to avoid a discontinuity at the boundary.
+    if let Some(motion) = motion.filter(|_| check_clip) {
+        let late = ((query_seconds - LATE_QUERY) / 5.0).min(1.0);
+        let brief = 1.0
+            - ((candidate_seconds - 25.0) / (CLIP_LIMIT - 25.0))
+                .max(0.0)
+                .powi(2);
+        let weight = late * brief * clip_mismatch(comparison, motion);
+        penalty += (MAX_DURATION_ADJUSTMENT - penalty) * weight;
+    }
+    penalty
+}
+
+fn clip_mismatch(comparison: &Similarity, motion: f64) -> f64 {
+    // Strong agreement in structure can explain some difference in band
+    // motion. For milder differences, require a rhythm mismatch as well.
+    let structure_gap = 0.90 - comparison.structure;
+    let strong = 0.55 - motion + structure_gap.min(0.0);
+    let joint = (0.60 - motion)
+        .min(0.65 - comparison.rhythm)
+        .min(structure_gap);
+    // A very similar pulse protects even clips with different dynamics.
+    (strong.max(joint) / 0.05)
+        .clamp(0.0, 1.0)
+        .min(rhythm_gap(comparison.rhythm))
+}
+
+fn minute_penalty(
+    comparison: &Similarity,
+    query_seconds: f64,
+    candidate_seconds: f64,
+    modulation: Option<f64>,
+    penalty: f64,
+) -> f64 {
+    const CLIP_SECONDS: f64 = 15.0;
+    // Keep scores for candidates >= 30 s unchanged. Lowering those can
+    // promote even shorter clips. Taper the extra correction over 29–30 s.
+    let late = ((query_seconds - 100.0) / 5.0).clamp(0.0, 1.0);
+    let brief = 1.0 - (candidate_seconds - 29.0).clamp(0.0, 1.0).powi(2);
+    let weight = late * brief;
+    // Use the larger disagreement once. Missing motion is not a mismatch.
+    let rhythm_gap = (0.60 - comparison.rhythm) / 0.05;
+    let motion_gap = modulation.map_or(0.0, |v| 0.60 - v);
+    let retained = |motion_range: f64| {
+        let mismatch = rhythm_gap.max(motion_gap / motion_range).clamp(0.0, 1.0);
+        1.0 - weight * mismatch
+    };
+
+    // Retain some of the duration-only relief (at most 1/8) for moderate
+    // motion differences. Demand closer agreement for the extra relief.
+    let base_relief = candidate_seconds.min(CLIP_SECONDS * retained(0.15)) / (2.0 * MINUTE);
+    let (relief, fade_seconds) = if let Some(tempo) = comparison.tempo {
+        // Use the stronger of close tempi and similar band modulation.
+        // Never count both as independent evidence.
+        let pace = tempo_match(tempo);
+        let motion = modulation.map_or(0.0, motion_match);
+        // Fade this evidence in between 15 and 30 seconds.
+        let span = (candidate_seconds / CLIP_SECONDS - 1.0).clamp(0.0, 1.0);
+        let ratio = candidate_seconds / MINUTE;
+        let evidence = ratio.min(0.5) * (1.0 + 2.0 * span * pace.max(motion));
+        // Preserve longer candidates when both cues are weak. Always
+        // retain at least a fifth of the ramped penalty.
+        let supported = ratio * ratio.max(evidence);
+        // Fade out over the full five seconds for clips up to 20 s,
+        // even with a known tempo. By 25 s, the fade lasts two seconds.
+        let fade = 5.0 - 3.0 * ((candidate_seconds - 20.0) / 5.0).clamp(0.0, 1.0);
+        ((supported.min(0.8) * retained(0.05)).max(base_relief), fade)
+    } else {
+        (base_relief, 5.0)
+    };
+
+    // Ramp up from 60 to 72 s. Reach the full penalty at two minutes.
+    let ramp = ((query_seconds - MINUTE) / 12.0).min(1.0);
+    let fade = ((2.0 * MINUTE - query_seconds) / fade_seconds).min(1.0);
+    penalty * ramp * (1.0 - relief * fade)
+}
+
 /// A search hit, borrowing its identifier from the collection.
 #[derive(Debug, PartialEq)]
 pub struct Match<'a, K> {
@@ -559,6 +963,7 @@ pub struct Match<'a, K> {
 /// To exclude alternate recordings of the same work, use [find_similar_by_work].
 /// To discourage redundant results after the first hit, use [find_diverse].
 /// To favor tracks with other close matches in common, use [find_neighbors].
+/// To downrank short clips in a mixed-duration catalog, use [TrackFeatures::discovery_score].
 ///
 /// ```
 /// use sonorill::{Analyzer, find_similar, SimilarityWeights};

@@ -172,8 +172,10 @@ together. `pitch_contour` summarizes pitch movement in 16 sections.
 Each has fixed size and is `None` when unavailable.
 `Mfcc::from_stats` accepts external means and spreads. Compare statistics
 computed with matching filter banks and conventions. If you replace `mfcc`
-with imported statistics, clear `mfcc_correlations` too. Excerpt scoring
-still needs `spectral_change` and `spectral_edges` on both recordings.
+with imported statistics, restore the corresponding correlations with
+`MfccCorrelations::from_values(saved)` or leave them unset. It accepts
+the 51 signed bytes from `values()` and rejects −128 or an incorrect length.
+Excerpt scoring still needs `spectral_change` and `spectral_edges` on both recordings.
 
 **Existing Rust code** that builds `Texture` with struct literals can add
 `spectral_modulation: None` and, if needed, `mfcc_correlations: None`.
@@ -265,7 +267,9 @@ To use the published source, pin the Git tag in your application's `Cargo.toml`.
 sonorill = { git = "https://github.com/nimiusrd/sonorill.git", tag = "v0.1.0" }
 ```
 
-For a local checkout next to your application, add this to the application's Cargo manifest.
+The `v0.1.0` tag predates `TrackFeatures::discovery_score` and
+`MfccCorrelations::from_values`. To use those methods, point your
+application at a local checkout of this revision.
 
 ```toml
 [dependencies]
@@ -308,6 +312,101 @@ For repeated searches, store the fixed-size `TrackFeatures` returned by
 other tracks without decoding them again. Compare two summaries directly
 with `TrackFeatures::similarity`. Tracks at or below −60 dBFS peak return
 `None`. The features have no stable format for storage on disk.
+
+Use `query.discovery_score(&candidate)` to rank a library that mixes songs
+and short clips. It starts with `DISCOVERY`, then subtracts up to 0.04 from
+candidates shorter than a minute when the query is longer than a minute.
+For queries between one and two minutes, closely matched tempos or similar
+changes in the 24 frequency bands can soften this penalty for candidates
+longer than 15 seconds when both BPMs are available. With a missing BPM,
+the relief is at most one eighth of the penalty. Queries up to one minute
+retain the original score.
+
+For queries over 100 and under 120 seconds, a strong mismatch in rhythm
+or band modulation limits the relief for clips shorter than 30 seconds.
+For clips of 20 seconds or less, relief fades from 115 to 120 seconds
+even when both tempos are known.
+
+For queries longer than 105 seconds, a clip under 29 seconds can incur
+an extra penalty within the same 0.04 limit. A large difference in band
+modulation can trigger it. A smaller difference also requires a mismatch
+in rhythm and structure. A close rhythm match or missing modulation data
+prevents this extra penalty. The rule continues past two minutes so a
+clip does not suddenly move up at that boundary.
+
+For queries over two minutes, a dynamic recording that ends quietly
+can recover the extra modulation penalty when the query also has clear
+level changes and a similar balance of bass and other bands. The basic
+duration penalty remains. Very brief candidates can lose more when the
+query has a high RMS-to-peak ratio or their band powers differ. A close
+match in band modulation helps once the clip spans more than one of
+the query's 16 sections. These adjustments fade in from 120 to 128
+seconds and use the same rhythm and missing-data safeguards.
+
+For a query longer than two minutes, a clip shorter than both 12 seconds
+and one query section can also lose points. This keeps fragments from
+moving up when longer excerpts move down. For clips under 48 seconds,
+the method checks high scores against the spectral envelope (MFCCs)
+when the query exceeds two minutes plus 1.5 times the clip length.
+This check fades out from 32 to 48 seconds as the usual timbre comparison
+gets more context. Strongly matching band motion or a fade supported by
+both tempo and rhythm can soften the discount. Missing MFCCs skip the
+envelope check. Both rules require measured band modulation and spare
+close rhythm matches. They share the 0.04 cap.
+
+When the query exceeds two minutes and the candidate exceeds one minute,
+the timbre adjustment can add up to 0.04. It looks for similar timbre and RMS-to-peak
+ratios, then checks both average spectral change and intermittent attacks
+across 24 bands. Uniform gain leaves the ratio unchanged. Missing spectral
+change or modulation on either track disables the boost.
+
+The boost fades in from 120 to 128 seconds for the query and from 60 to
+64 seconds for the candidate. It closes at most a quarter of the gap to
+1.0, so this adjustment alone can raise a score of 0.96 to at most 0.97.
+
+Different mixes of the same performance can have different timbres. When
+both tracks exceed two minutes and differ in length by less than one
+second, the method also checks for matching versions. The tempos, beat
+coverage and structure must agree. It compares the relative strengths of
+the 12 pitch classes and how the level rises and falls across 16 sections.
+A flat profile, missing tempo or too few observed beats disables this
+adjustment. No key label or track metadata is required.
+
+The larger of the two boosts wins. The version boost fades in as the
+shorter track goes from 120 to 122 seconds. It can add at most 0.12 and
+close at most three quarters of the gap to 1.0. For example, a score of
+0.96 can rise to at most 0.99.
+
+This Rust method is directional. Apply it to **every** candidate before
+selecting the top results. The CLI, `find_similar` and `TrackFeatures::similarity`
+use the original scores without these adjustments.
+
+We tuned this heuristic on one local catalog of 9,076 tracks. Among 897
+queries lasting 60 to under 120 seconds, 268 had a clip under 30 seconds
+in the top five, down from 427 with unadjusted `DISCOVERY`. For the 505
+queries with another title by the same artist on another album, top-five
+matches rose from 96 to 98, with six gains and four losses compared with
+unadjusted `DISCOVERY`.
+
+For the 186 queries lasting 105 to under 120 seconds, clips under
+30 seconds occupied 62 of 930 slots, down from 71 with `72292b2`.
+Of 112 eligible queries, 33 returned a match, up from 31. Across all
+queries lasting 60 to under 120 seconds, all 145 previously matching
+pairs kept or improved their rank.
+
+We compared the version adjustment with `a473e18` on the same catalog.
+For 71 same-album pairs differing only by a subtitle, each track served
+as the query once. The other version appeared in the top five for 69 of
+142 queries, up from 20. No previous hit was lost. On the 27 pairs set
+aside before tuning, hits rose from 13 to 25 of 54. All 49 gains came
+from two albums. Tags defined evaluation groups only. These checks do
+not establish how the ranking will perform on other catalogs or how
+listeners will judge the results.
+
+For queries of at least two minutes, another title from the same album
+appeared in the top five for 2,524 of 7,164 eligible queries, up from
+2,511. Clips under 30 seconds still occupied 650 of 36,280 slots. All
+scores for queries or candidates up to 120 seconds stayed unchanged.
 
 The [catalog example](examples/catalog.rs) reuses the same features for two searches.
 

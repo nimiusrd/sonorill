@@ -78,6 +78,14 @@ impl Mfcc {
 pub struct MfccCorrelations([i8; PAIRS]);
 
 impl MfccCorrelations {
+    /// Restore the 51 quantized correlations returned by [Self::values].
+    /// Returns `None` for a different length or a value outside −127..=127.
+    /// Use the [Mfcc] statistics from the same analysis.
+    pub fn from_values(values: &[i8]) -> Option<Self> {
+        let values: [i8; PAIRS] = values.try_into().ok()?;
+        (!values.contains(&i8::MIN)).then_some(Self(values))
+    }
+
     /// Signed correlations scaled by 127. For each order 2 through 19,
     /// list up to three preceding orders, lowest first.
     pub fn values(&self) -> &[i8] {
