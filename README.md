@@ -324,27 +324,34 @@ retain the original score.
 
 For queries over 100 and under 120 seconds, a strong mismatch in rhythm
 or band modulation limits the relief for clips shorter than 30 seconds.
-Missing band measurements count as neither agreement nor disagreement.
 For clips of 20 seconds or less, relief fades from 115 to 120 seconds
 even when both tempos are known.
+
+For queries longer than 105 seconds, a clip under 29 seconds can incur
+an extra penalty within the same 0.04 limit. A large difference in band
+modulation can trigger it. A smaller difference also requires a mismatch
+in rhythm and structure. A close rhythm match or missing modulation data
+prevents this extra penalty. The rule continues past two minutes so a
+clip does not suddenly move up at that boundary.
 
 This Rust method is directional. Apply it to **every** candidate before
 selecting the top results. The CLI, `find_similar` and `TrackFeatures::similarity`
 still compare the original features without this penalty.
 
 We tuned this heuristic on one local catalog of 9,076 tracks. Among 897
-queries lasting 60 to under 120 seconds, the number with a clip under
-30 seconds in the top five fell from 427 to 271 compared with unadjusted
-`DISCOVERY`. For the 505 queries with another title by the same artist on
-another album, both rankings found a match in 96 cases, with four gains
-and four losses.
+queries lasting 60 to under 120 seconds, 268 had a clip under 30 seconds
+in the top five, down from 427 with unadjusted `DISCOVERY`. For the 505
+queries with another title by the same artist on another album, top-five
+matches rose from 96 to 98, with six gains and four losses compared with
+unadjusted `DISCOVERY`.
 
-Among 186 queries lasting 105 to under 120 seconds, 49 included a clip
-under 30 seconds in the top five with the previous duration adjustment
-(`6db7b3c`). The revised adjustment brought that down to 45. All 49
-matching pairs across the 31 previously successful queries kept their
-ranks. These tags are a proxy for similarity. Listener preferences and
-other catalogs may differ.
+Compared with the previous adjustment (`72292b2`), the 186 queries
+lasting 105 to under 120 seconds returned 62 clips under 30 seconds in
+930 slots, down from 71. The number of queries with a match rose from
+31 to 33 out of 112 eligible queries. All 145 previously matching pairs
+across the full 60 to under 120 second group kept or improved their rank.
+These tags are a proxy for similarity. Listener preferences and other
+catalogs may differ.
 
 The [catalog example](examples/catalog.rs) reuses the same features for two searches.
 

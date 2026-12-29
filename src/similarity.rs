@@ -477,8 +477,10 @@ impl TrackFeatures {
     /// shorter than a minute by up to 0.04. For queries under two minutes,
     /// close tempos or similar band modulation can soften the penalty when
     /// both tempos are available. Near two minutes, a strong mismatch
-    /// in rhythm or band modulation limits this relief for clips shorter
-    /// than 30 seconds. Scores remain in 0..=1.
+    /// in rhythm or band modulation limits this relief. For queries over
+    /// 105 seconds, clips shorter than 29 seconds can lose more of their
+    /// score within the same 0.04 limit when band motion differs. A close
+    /// rhythm match protects a clip from that extra penalty.
     ///
     /// The result is directional. Score all candidates before taking the
     /// best matches. [Self::similarity] and [find_similar] remain symmetric
@@ -580,34 +582,79 @@ impl TrackFeatures {
     }
 }
 
+const MINUTE: f64 = 60.0;
+
 fn adjust_for_duration(
     comparison: &Similarity,
     query_seconds: f64,
     candidate_seconds: f64,
     modulation: impl FnOnce() -> Option<f64>,
 ) -> f64 {
-    const MINUTE: f64 = 60.0;
     const MAX_PENALTY: f64 = 0.04;
-    const CLIP_SECONDS: f64 = 15.0;
+    const CLIP_LIMIT: f64 = 29.0;
+    const LATE_QUERY: f64 = 105.0;
     let score = comparison.score;
     if query_seconds <= MINUTE || candidate_seconds >= MINUTE {
         return score;
     }
-    let penalty = MAX_PENALTY * (1.0 - candidate_seconds / MINUTE);
-    if query_seconds >= 2.0 * MINUTE {
-        return (score - penalty).max(0.0);
-    }
 
+    let minute_query = query_seconds < 2.0 * MINUTE;
+    let check_clip = query_seconds > LATE_QUERY && candidate_seconds < CLIP_LIMIT;
+    let needs_motion = minute_query
+        && (comparison.tempo.is_some() || (query_seconds > 100.0 && candidate_seconds < 30.0));
+    let motion = (needs_motion || check_clip).then(modulation).flatten();
+
+    let mut penalty = MAX_PENALTY * (1.0 - candidate_seconds / MINUTE);
+    if minute_query {
+        penalty = minute_penalty(
+            comparison,
+            query_seconds,
+            candidate_seconds,
+            motion,
+            penalty,
+        );
+    }
+    // A short clip may still outrank a full track after all relief is gone.
+    // Use only the unused part of the same 0.04 budget. Keep this check
+    // past two minutes so a longer query cannot give the clip a boost.
+    if let Some(motion) = motion.filter(|_| check_clip) {
+        let late = ((query_seconds - LATE_QUERY) / 5.0).min(1.0);
+        let brief = 1.0
+            - ((candidate_seconds - 25.0) / (CLIP_LIMIT - 25.0))
+                .max(0.0)
+                .powi(2);
+        let weight = late * brief * clip_mismatch(comparison, motion);
+        penalty += (MAX_PENALTY - penalty) * weight;
+    }
+    (score - penalty).max(0.0)
+}
+
+fn clip_mismatch(comparison: &Similarity, motion: f64) -> f64 {
+    // Strong agreement in structure can explain some difference in band
+    // motion. For milder differences, require a rhythm mismatch as well.
+    let structure_gap = 0.90 - comparison.structure;
+    let strong = 0.55 - motion + structure_gap.min(0.0);
+    let joint = (0.60 - motion)
+        .min(0.65 - comparison.rhythm)
+        .min(structure_gap);
+    // A very similar pulse protects even clips with different dynamics.
+    let rhythm_limit = (0.90 - comparison.rhythm) / 0.025;
+    (strong.max(joint) / 0.05).min(rhythm_limit).clamp(0.0, 1.0)
+}
+
+fn minute_penalty(
+    comparison: &Similarity,
+    query_seconds: f64,
+    candidate_seconds: f64,
+    modulation: Option<f64>,
+    penalty: f64,
+) -> f64 {
+    const CLIP_SECONDS: f64 = 15.0;
     // Keep scores for candidates >= 30 s unchanged. Lowering those can
     // promote even shorter clips. Taper the extra correction over 29–30 s.
     let late = ((query_seconds - 100.0) / 5.0).clamp(0.0, 1.0);
     let brief = 1.0 - (candidate_seconds - 29.0).clamp(0.0, 1.0).powi(2);
     let weight = late * brief;
-    let modulation = if comparison.tempo.is_some() || weight > 0.0 {
-        modulation()
-    } else {
-        None
-    };
     // Use the larger disagreement once. Missing motion is not a mismatch.
     let rhythm_gap = (0.60 - comparison.rhythm) / 0.05;
     let motion_gap = modulation.map_or(0.0, |v| 0.60 - v);
@@ -642,7 +689,7 @@ fn adjust_for_duration(
     // Ramp up from 60 to 72 s. Reach the full penalty at two minutes.
     let ramp = ((query_seconds - MINUTE) / 12.0).min(1.0);
     let fade = ((2.0 * MINUTE - query_seconds) / fade_seconds).min(1.0);
-    (score - penalty * ramp * (1.0 - relief * fade)).max(0.0)
+    penalty * ramp * (1.0 - relief * fade)
 }
 
 /// A search hit, borrowing its identifier from the collection.

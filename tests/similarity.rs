@@ -155,6 +155,67 @@ fn discovery_restricts_short_matches_when_the_tempo_masks_a_disagreement() {
 }
 
 #[test]
+fn discovery_limits_unconfirmed_clips_without_discarding_rhythm_matches() {
+    let mut report = analyze(&tone(440.0));
+    report.rhythm.beat_frames.clear();
+    report.texture.onset_correlation = None;
+    let mut track = |seconds: u64, bpm, pulse, motion| {
+        report.frames = u64::from(report.sample_rate) * seconds;
+        report.rhythm.bpm = bpm;
+        report.metrics.rhythm = pulse;
+        report.metrics.density = pulse;
+        report.texture.spectral_modulation = motion;
+        report.features().unwrap()
+    };
+    for tempo in [None, Some(120.0)] {
+        let steady = Some([0.2; 24]);
+        let varied = Some([0.7; 24]);
+        let clip = track(24, tempo, 0.8, varied);
+        let start = track(105, tempo, 1.0, steady);
+        let halfway = track(107, tempo, 1.0, steady);
+        assert!((penalty(start, clip) - 0.024).abs() < 1e-12);
+        assert!((penalty(halfway, clip) - 0.0304).abs() < 1e-12);
+        for seconds in [110, 119, 120, 210] {
+            let query = track(seconds, tempo, 1.0, steady);
+            let closer = track(24, tempo, 1.0, varied);
+            let unknown = track(24, tempo, 0.8, None);
+            assert_eq!(penalty(clip, query), 0.0);
+            assert!((penalty(query, clip) - 0.04).abs() < 1e-12);
+            assert!((penalty(query, closer) - 0.024).abs() < 1e-12);
+            assert!(penalty(query, unknown) <= 0.024 + 1e-12);
+            for (length, expected) in [(25, 0.04), (27, 0.0355), (29, 0.04 * 31.0 / 60.0)] {
+                let excerpt = track(length, tempo, 0.8, varied);
+                assert!((penalty(query, excerpt) - expected).abs() < 1e-12);
+            }
+        }
+    }
+}
+
+#[test]
+fn discovery_requires_both_rhythm_and_structure_to_confirm_a_moderate_gap() {
+    let mut report = analyze(&tone(440.0));
+    report.rhythm.beat_frames.clear();
+    report.texture.onset_correlation = None;
+    let mut track = |seconds: u64, pulse, dynamics, motion| {
+        report.frames = u64::from(report.sample_rate) * seconds;
+        report.metrics.rhythm = pulse;
+        report.metrics.density = pulse;
+        report.metrics.dynamics = dynamics;
+        report.texture.spectral_modulation = Some([motion; 24]);
+        report.features().unwrap()
+    };
+    let query = track(120, 1.0, 0.0, 0.0);
+    // A band score of 0.575 is halfway across the transition.
+    let motion = (1.0 / 0.575 - 1.0) / 4.0;
+    let rhythm_only = track(24, 0.6, 0.0, motion);
+    let structure_only = track(24, 0.8, 1.0, motion);
+    let both = track(24, 0.6, 1.0, motion);
+    assert!((penalty(query, rhythm_only) - 0.024).abs() < 1e-12);
+    assert!((penalty(query, structure_only) - 0.024).abs() < 1e-12);
+    assert!((penalty(query, both) - 0.032).abs() < 1e-12);
+}
+
+#[test]
 fn discovery_fades_brief_clips_earlier_than_longer_matches() {
     let mut report = analyze(&tone(440.0));
     let mut track = |seconds: u64| {
