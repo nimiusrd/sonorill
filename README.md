@@ -334,6 +334,15 @@ in rhythm and structure. A close rhythm match or missing modulation data
 prevents this extra penalty. The rule continues past two minutes so a
 clip does not suddenly move up at that boundary.
 
+For queries over two minutes, a dynamic recording that ends quietly
+can recover the extra modulation penalty when the query also has clear
+level changes and a similar balance of bass and other bands. The basic
+duration penalty remains. Very brief candidates can lose more when the
+query has a high RMS-to-peak ratio or their band powers differ. A close
+match in band modulation helps once the clip spans more than one of
+the query's 16 sections. These adjustments fade in from 120 to 128
+seconds and use the same rhythm and missing-data safeguards.
+
 This Rust method is directional. Apply it to **every** candidate before
 selecting the top results. The CLI, `find_similar` and `TrackFeatures::similarity`
 still compare the original features without this penalty.
@@ -345,13 +354,20 @@ queries with another title by the same artist on another album, top-five
 matches rose from 96 to 98, with six gains and four losses compared with
 unadjusted `DISCOVERY`.
 
-Compared with the previous adjustment (`72292b2`), the 186 queries
-lasting 105 to under 120 seconds returned 62 clips under 30 seconds in
-930 slots, down from 71. The number of queries with a match rose from
-31 to 33 out of 112 eligible queries. All 145 previously matching pairs
-across the full 60 to under 120 second group kept or improved their rank.
-These tags are a proxy for similarity. Listener preferences and other
-catalogs may differ.
+For the 186 queries lasting 105 to under 120 seconds, clips under
+30 seconds occupied 62 of 930 slots, down from 71 with `72292b2`.
+Of 112 eligible queries, 33 returned a match, up from 31. Across all
+queries lasting 60 to under 120 seconds, all 145 previously matching
+pairs kept or improved their rank.
+
+Compared with `3060617`, all scores for queries of up to two minutes
+stayed the same. For 7,256 queries lasting at least two minutes,
+clips under 30 seconds occupied 898 of 36,280 top-five slots, down
+from 992. Of 7,164 queries with another title on the same album,
+2,109 returned one in the top five, up from 2,105. All 3,085 previous
+matching pairs stayed in the top five, with 11 additions. Album and
+title tags were used only for evaluation. Listener preferences and
+results on other catalogs may differ.
 
 The [catalog example](examples/catalog.rs) reuses the same features for two searches.
 

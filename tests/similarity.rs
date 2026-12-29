@@ -192,6 +192,122 @@ fn discovery_limits_unconfirmed_clips_without_discarding_rhythm_matches() {
 }
 
 #[test]
+fn discovery_restores_only_the_motion_penalty_for_a_brief_dynamic_performance() {
+    let mut report = analyze(&tone(440.0));
+    report.rhythm.beat_frames.clear();
+    report.texture.onset_correlation = None;
+    report.metrics.dynamics = 0.5;
+    report.metrics.contrast = 1.0;
+    report.peak = 1.0;
+    report.rms = 0.15;
+    let mut track = |seconds: u64, pulse, motion, end| {
+        report.frames = u64::from(report.sample_rate) * seconds;
+        report.metrics.rhythm = pulse;
+        report.metrics.density = pulse;
+        report.metrics.level_contour[SECTIONS - 1] = end;
+        report.texture.spectral_modulation = Some([motion; 24]);
+        report.features().unwrap()
+    };
+    let fading = track(24, 0.8, 1.0, 0.0);
+    let cut = track(24, 0.8, 1.0, 0.5);
+    let matching = track(24, 0.8, 0.0, 0.0);
+    for (seconds, expected) in [(119, 0.04), (120, 0.04), (124, 0.032), (128, 0.024)] {
+        let query = track(seconds, 1.0, 0.0, 0.0);
+        assert!((penalty(query, fading) - expected).abs() < 1e-12);
+        assert!((penalty(query, cut) - 0.04).abs() < 1e-12);
+        assert_eq!(penalty(fading, query), 0.0);
+    }
+    let query = track(256, 1.0, 0.0, 0.0);
+    assert!((penalty(query, fading) - penalty(query, matching)).abs() < 1e-12);
+    let fragment = track(12, 0.8, 1.0, 0.0);
+    assert!((penalty(query, fragment) - 0.04).abs() < 1e-12);
+}
+
+#[test]
+fn discovery_limits_short_coverage_without_counting_multiple_gaps_twice() {
+    let mut report = analyze(&tone(440.0));
+    report.rhythm.beat_frames.clear();
+    report.texture.onset_correlation = None;
+    let mut track = |seconds: u64, peak: f32, sustain: f64, pulse, band, motion| {
+        report.frames = u64::from(report.sample_rate) * seconds;
+        report.peak = peak;
+        report.rms = f64::from(peak) * sustain;
+        report.metrics.rhythm = pulse;
+        report.metrics.density = pulse;
+        report.spectrum.band_power.fill(0.0);
+        report.spectrum.band_power[band] = 1.0;
+        report.texture.spectral_modulation = motion;
+        report.features().unwrap()
+    };
+    let measured = Some([0.0; 24]);
+    let query = track(320, 1.0, 0.25, 1.0, 2, measured);
+    let quieter = track(320, 0.25, 0.25, 1.0, 2, measured);
+    let dynamic = track(320, 1.0, 0.15, 1.0, 2, measured);
+    let different = Some([0.25; 24]);
+    let clip = track(30, 1.0, 0.2, 0.8, 2, different);
+    let other = track(30, 1.0, 0.2, 0.8, 3, different);
+    let aligned = track(30, 1.0, 0.2, 1.0, 3, different);
+    let similar_motion = track(30, 1.0, 0.2, 0.8, 3, measured);
+    let missing = track(30, 1.0, 0.2, 0.8, 3, None);
+    assert_eq!(query.discovery_score(&clip), quieter.discovery_score(&clip));
+    for (a, b) in [(query, clip), (query, other), (dynamic, other)] {
+        assert!((penalty(a, b) - 0.025).abs() < 1e-12);
+    }
+    for (a, b) in [(dynamic, clip), (query, aligned), (query, missing)] {
+        assert!((penalty(a, b) - 0.02).abs() < 1e-12);
+    }
+    assert!((penalty(query, similar_motion) - 0.02).abs() < 1e-12);
+    let longer = track(45, 1.0, 0.2, 0.8, 2, different);
+    assert!((penalty(query, longer) - 0.01).abs() < 1e-12);
+    let extended = track(480, 1.0, 0.25, 1.0, 2, measured);
+    assert!((penalty(extended, longer) - 0.015_625).abs() < 1e-12);
+    let minute = track(60, 1.0, 0.2, 0.8, 2, measured);
+    assert_eq!(penalty(query, minute), 0.0);
+}
+
+#[test]
+fn discovery_penalty_varies_continuously_with_duration_for_fixed_features() {
+    let mut report = analyze(&tone(440.0));
+    let rate = u64::from(report.sample_rate);
+    report.rhythm.beat_frames.clear();
+    report.texture.onset_correlation = None;
+    report.metrics.dynamics = 0.5;
+    report.metrics.contrast = 1.0;
+    report.metrics.level_contour[SECTIONS - 1] = 0.0;
+    let mut track = |frames, sustain: f64, pulse, motion| {
+        report.frames = frames;
+        report.rms = sustain * f64::from(report.peak);
+        report.metrics.rhythm = pulse;
+        report.metrics.density = pulse;
+        report.texture.spectral_modulation = Some([motion; 24]);
+        report.features().unwrap()
+    };
+    for (sustain, motion) in [(0.15, 1.0), (0.2, 0.25), (0.3, 0.0)] {
+        for seconds in [120, 128, 192, 256, 320, 480, 640] {
+            let n = seconds * rate;
+            let before = track(n - 1, sustain, 1.0, 0.0);
+            let query = track(n, sustain, 1.0, 0.0);
+            let after = track(n + 1, sustain, 1.0, 0.0);
+            let mut last = 0.04;
+            for d in 1..=60 {
+                let frames = d * rate;
+                for k in [frames - 1, frames, frames + 1] {
+                    let candidate = track(k, 0.15, 0.8, motion);
+                    let loss = penalty(query, candidate);
+                    assert!(loss >= 0.0 && loss <= last + 1e-12);
+                    assert!((loss - penalty(before, candidate)).abs() < 1e-5);
+                    assert!((loss - penalty(after, candidate)).abs() < 1e-5);
+                    if k >= frames {
+                        assert!((loss - last).abs() < 1e-5);
+                    }
+                    last = loss;
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn discovery_requires_both_rhythm_and_structure_to_confirm_a_moderate_gap() {
     let mut report = analyze(&tone(440.0));
     report.rhythm.beat_frames.clear();
