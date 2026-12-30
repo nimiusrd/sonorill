@@ -2,6 +2,10 @@
 
 [日本語](relative-keys.ja.md) · [Key stability and alternate recordings](key-stability.md)
 
+> **Archived loop evaluation.** The Apple Loops procedures and figures on this page are historical.
+> Exclude those recordings and derivatives from tuning, validation and regression tests.
+> Use the [current CC0 loop evaluation](open-loops.md).
+
 We compared `f5ec824` and `eacc9f7` on the same recordings. **Use the full track for key estimation when possible.** On the 120 minor-key recordings in [GuitarSet 1.1.0](https://zenodo.org/records/3371780), exact matches rose from 73 to 89. Six-second excerpts from inside the recording still had many relative-key errors.
 
 For retrieval, we removed every version of the query work. The most useful settings depended on whether the goal was to match an artist across songs or a style across performers. These tests use existing labels. We have no listener ratings of similarity.
@@ -121,6 +125,8 @@ Treating repeated searches of the same work as independent could understate unce
 This checks the association of rankings and labels in these collections. We compared multiple settings. Zero exceedances still allow a nonzero probability. Generalization to other libraries or listener preferences remains untested.
 
 ## Reproduction
+
+For loop tests use the [current procedure](open-loops.md#reproduce-the-comparison).
 
 [modes.py](modes.py) and [different.py](different.py) were added in `d121db2`. Use Rust 1.87 or later, Python 3.12 or later, and the two verified GuitarSet 1.1.0 archives `audio_mono-mic.zip` and `annotation.zip` in one directory. The Python scripts use only the standard library. Run these commands from the repository root. They build the earlier analyzer in a temporary directory, leaving the current checkout intact.
 

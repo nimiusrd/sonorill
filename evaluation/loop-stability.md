@@ -2,6 +2,10 @@
 
 [日本語](loop-stability.ja.md) · [Previous comparison](short-excerpts.md) · [CLI and Rust usage](../README.md)
 
+> **Archived loop evaluation.** The Apple Loops procedures and figures on this page are historical.
+> Exclude those recordings and derivatives from tuning, validation and regression tests.
+> Use the [current CC0 loop evaluation](open-loops.md).
+
 Arrows compare `4bf7b7b` → `5bf8fb7` on the same audio and with the same named preset. **Agreement** requires two estimates with the same tonic and mode. **Correctness** requires a match to the reference label. Two missing keys never count as agreement.
 
 - **For one complete loop**, use `--loop-key`. Moving the seam left the entire output unchanged on all 431 loops. The analyzer returned 368 keys, of which 161 matched their tags.
@@ -165,6 +169,8 @@ Eight-second excerpts use three starts at 17%, 48% and 72% and the same position
 When the target is another recording of the same piece we keep the query work eligible. For 64 alternate versions among 190 candidates, `balanced` gave 45 → 45 top-one hits and 54 → 53 top-five hits. For disjoint 20-second excerpts from the same 235 recordings, `balanced` gave 166 → 168 top-one hits and 190 → 194 top-five hits. The `segment` preset gave 169 → 170 top-one hits.
 
 ## Reproduce the comparison
+
+For loop tests use the [current procedure](open-loops.md#reproduce-the-comparison).
 
 Use Rust 1.87 or newer and Python 3.12 or newer with their standard libraries. We used Rust 1.98.1 and Python 3.14.7. Follow the [GuitarSet setup](README.md) to place the microphone and annotation archives together. Run from the repository root.
 

@@ -2,6 +2,10 @@
 
 [日本語](loop-accuracy.ja.md) · [Previous evaluation](loop-stability.md) · [CLI and Rust usage](../README.md)
 
+> **Archived loop evaluation.** The Apple Loops procedures and figures on this page are historical.
+> Exclude those recordings and derivatives from tuning, validation and regression tests.
+> Use the [current CC0 loop evaluation](open-loops.md).
+
 The comparisons below run `74de9f1` → `8395d8d` on the same audio, labels, candidates and search profiles. A single value in a table means both versions agree at the displayed precision.
 
 - **Keys of complete loops** improved from 161 to 207 correct out of 431 loops under eight seconds (37.4% → 48.0%). Moving the seam preserved the output for all 431 loops, including errors and abstentions.
@@ -234,6 +238,8 @@ For each profile, let `D` be the sum of squared differences and `S` the sum of t
 During prototyping the two distances had different scales. This let short candidates with little or no correction take first place unusually often. We revised the distance and added a [regression test](../tests/similarity.rs) in which the acoustically closer track stays ahead as the other candidate changes length. Key names and confidence do not affect the ranking.
 
 ## Reproduction
+
+For loop tests use the [current procedure](open-loops.md#reproduce-the-comparison).
 
 Use Rust 1.87 or newer and Python 3.12 or newer. Both use only their standard libraries. The runs here used Rust 1.98.1 and Python 3.14.7. Place the microphone and annotation archives together as described in the [GuitarSet instructions](README.md). Run the commands from the repository root.
 
