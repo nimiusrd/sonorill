@@ -11,9 +11,12 @@ use only the standard library. The build and tests have no third-party dependenc
 [use the library from Git or a local checkout](#use-the-library). Registry publication is disabled
 while we evaluate performance in a player.
 
-Key and tempo estimates can be absent. In the [recorded audio evaluation](evaluation/tonic-artists.md),
-the tonic and mode were both correct for 259 of 360 guitar recordings and
-410 of 822 loops, counting unknown keys as misses. Search scores describe
+Key and tempo estimates can be absent. Exact keys matched for 259 of 360
+[guitar recordings](evaluation/tonic-artists.md). In the
+[current loop evaluation](evaluation/open-loops.md), keys matched for 24 of
+24 synthesized Pulse chord loops and 1 of 5 Microlag loops with explicit
+major or minor labels. These counts include unknowns as misses.
+Search scores describe
 audio similarity. They do not predict a listener's preferences.
 
 ## Try it
@@ -660,6 +663,11 @@ size of a single summary excludes map and ID overhead. Measure decoding, disk
 access, memory and playback under load separately in the host application.
 
 ## Accuracy on recordings
+
+[The CC0 loop evaluation](evaluation/open-loops.md) lists the current
+sources, preparation steps, accuracy below eight seconds and stability
+under rotation and transposition. The older reports below include retired
+loop protocols and results. Exclude them from tuning, validation and regression tests.
 
 [Tonic stability and cross-artist search](evaluation/tonic-artists.md)
 separates accuracy from consistency across edits and measures same-genre

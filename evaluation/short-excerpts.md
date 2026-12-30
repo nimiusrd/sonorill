@@ -2,6 +2,10 @@
 
 [日本語](short-excerpts.ja.md) · [Previous evaluation](relative-keys.md) · [Library and CLI guide](../README.md)
 
+> **Archived loop evaluation.** The Apple Loops procedures and figures on this page are historical.
+> Exclude those recordings and derivatives from tuning, validation and regression tests.
+> Use the [current CC0 loop evaluation](open-loops.md).
+
 We compared `060b00d` with `150627a` on the same audio. Arrows run from old to new except in the table about work IDs.
 
 - **With six seconds of audio**, relative-key errors fell from 155 to 119 in 720 contiguous GuitarSet excerpts. Exact matches rose from 243 to 283. Use the full recording for a global key when possible. With limited reading time, `--check-key` samples separated passages and can abstain.
@@ -142,6 +146,8 @@ For grouped results, the old default to `sound` comparison gave 24 → 34 top-on
 On the [64 version pairs](key-stability.md) against 190 candidates, the default gained at rank one (39 → 45) and in the top five (52 → 54). Top-one hits went from five to six of six backing tracks, stayed at 17 of 33 other arrangements, and rose from 17 to 22 of 25 night versions. On 235 recordings, finding another 20 s excerpt from the same recording with `segment` improved from 164 to 169 top-one hits. These tasks deliberately retain the query work.
 
 ## Reproduce the comparison
+
+For loop tests use the [current procedure](open-loops.md#reproduce-the-comparison).
 
 Use Rust 1.87+ and Python 3.12+. We used Rust 1.98.1 and Python 3.14.7 with their standard libraries. Place the GuitarSet `audio_mono-mic.zip` and `annotation.zip` archives together and run from the repository root.
 

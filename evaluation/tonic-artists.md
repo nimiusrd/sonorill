@@ -2,6 +2,10 @@
 
 [日本語](tonic-artists.ja.md) · [Earlier evaluation](tonic-albums.md) · [Usage](../README.md)
 
+> **Archived loop evaluation.** The Apple Loops procedures and figures on this page are historical.
+> Exclude those recordings and derivatives from tuning, validation and regression tests.
+> Use the [current CC0 loop evaluation](open-loops.md).
+
 We compared `2d94cfa` and `059ee79` on identical audio. Tables show earlier → current counts and give a single number where the counts agree.
 
 - **Tonic accuracy** rose to 278/360 guitar recordings from 275/360 and to 445/822 complete loops from 433/822. The two other guitarists had two fewer correct tonic estimates overall. Much of the loop improvement came from resolving previously unknown cases.
@@ -227,6 +231,8 @@ Within each of the six development sets, we kept albums together and divided eac
 - **GuitarSet style across players and pieces.** In 3,600 trials with matching roles, default top-1 went from 875 to 876 and top-5 from 2,408 to 2,403. Switching between accompaniment and solo gave 792 → 793 and 2,344 → 2,334. With `sound` and matching roles, top-5 fell from 2,294 to 2,279.
 
 ## Reproduction
+
+For loop tests use the [current procedure](open-loops.md#reproduce-the-comparison).
 
 Use Rust 1.87 or newer and the Python 3.12+ standard library. We tested with Rust 1.98.1 and Python 3.14.7. Run from the repository root and adjust the path to the [GuitarSet recordings and annotations](README.md).
 

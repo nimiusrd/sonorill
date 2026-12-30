@@ -2,7 +2,9 @@
 
 [English](README.md)
 
-最新の比較は[主音の安定性と別アーティストの楽曲検索](tonic-artists.ja.md)です。録音の両端を変える `key_edits.py` と、アーティストとアルバムを分けて検索する `artist_search.py` の実行例もあります。長調・短調の指定がない素材には、`tonic` 列と `wav` 列を用意して `phase.py loops --tonic-only` を使えます。
+**現行のループ評価**は [CC0 ループ 1 周分のキー推定](open-loops.ja.md) にまとめました。取得方法、ハッシュの照合、調整用との分離、8 秒未満の内訳、切れ目の変更と移調の検証を含みます。Apple Loops とその派生データはすべての調整、検証、回帰評価から除外します。過去の報告にある旧ループの手順と数値は使いません。
+
+ギター録音と楽曲検索については[主音の安定性と別アーティストの楽曲検索](tonic-artists.ja.md)に、録音の両端を変える `key_edits.py` と、アーティストとアルバムを分けて検索する `artist_search.py` の実行例があります。
 
 以前の結果は[主音の推定と別アルバムの実音源検索](tonic-albums.ja.md)、[同主調の判定と別編曲・別アルバムの検索](parallel-keys.ja.md)、[ループの正解率と切り出し位置ごとの検索精度](loop-accuracy.ja.md)、[ループの安定性](loop-stability.ja.md)、[短い区間のキー推定と異曲検索](short-excerpts.ja.md)、[短調・平行調と異曲検索](relative-keys.ja.md)、[キーの安定性と別バージョンの検索](key-stability.ja.md)にまとめました。以下は `37513e0` 時点の比較です。
 

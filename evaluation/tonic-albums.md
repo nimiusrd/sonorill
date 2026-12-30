@@ -2,6 +2,10 @@
 
 [日本語](tonic-albums.ja.md) · [Previous evaluation](parallel-keys.md) · [CLI and Rust API](../README.md)
 
+> **Archived loop evaluation.** The Apple Loops procedures and figures on this page are historical.
+> Exclude those recordings and derivatives from tuning, validation and regression tests.
+> Use the [current CC0 loop evaluation](open-loops.md).
+
 We ran `043544a` and `190b5cf` on the same audio, candidates and scoring rules. We used the evaluation scripts at `176f1f4`. Arrows go from earlier to current.
 
 - **Tonic accuracy** improved from 267 to 275 of 360 GuitarSet recordings and from 419 to 433 of 822 complete loops. Exact keys, including mode, rose from 251 to 256 and from 387 to 399 respectively.
@@ -226,6 +230,8 @@ We used the [shortlist example](../examples/shortlist.rs) on the 140 validation 
 - **Mixed-length galleries.** We queried with full tracks. In input order we alternated full candidates with six-second excerpts at 20%, then swapped assignments. Excerpts filled 50% of candidate slots in total. Across 280 queries, `balanced` gave 30 / 78 → 30 / 82 hits and `sound` gave 25 / 68 → 31 / 77. The number of times an excerpt ranked first rose from 45 to 76 and from 26 to 87 respectively. Input duration affects the score distribution.
 
 ## Reproducing the checks
+
+For loop tests use the [current procedure](open-loops.md#reproduce-the-comparison).
 
 Use Rust 1.87+ and Python 3.12+ with their standard libraries. We ran Rust 1.98.1 and Python 3.14.7. From the repository root, set the location of the [GuitarSet microphone audio and annotations](README.md).
 

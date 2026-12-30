@@ -2,10 +2,14 @@
 
 [日本語](README.ja.md)
 
-See [tonic stability and cross-artist search](tonic-artists.md) for the latest
-results and examples using `key_edits.py` and `artist_search.py`. For a
-sample library with tonic tags and no reference mode, use
-`phase.py loops --tonic-only` with `tonic` and `wav` columns.
+**Current loop evaluation.** See [complete CC0 loops](open-loops.md) for
+sources, checksum verification, the evaluation split, results below eight
+seconds and checks under rotation and transposition. Exclude Apple Loops
+and their derivatives from all tuning, validation and regression testing.
+The older loop protocols and results below are archived.
+
+For guitar recordings and retrieval, [tonic stability and cross-artist search](tonic-artists.md)
+includes examples using `key_edits.py` and `artist_search.py`.
 The preceding reports cover [tonic estimation and cross-album search](tonic-albums.md)
 and [parallel keys, arrangements and cross-album retrieval](parallel-keys.md).
 Earlier reports measure [loop accuracy and search by excerpt position](loop-accuracy.md).

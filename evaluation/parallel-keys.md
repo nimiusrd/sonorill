@@ -2,6 +2,10 @@
 
 [日本語](parallel-keys.ja.md) · [Previous evaluation](loop-accuracy.md) · [CLI and Rust API](../README.md)
 
+> **Archived loop evaluation.** The Apple Loops procedures and figures on this page are historical.
+> Exclude those recordings and derivatives from tuning, validation and regression tests.
+> Use the [current CC0 loop evaluation](open-loops.md).
+
 We ran `032793b` and `78c7530` on the same recordings. Arrows point from the earlier result to the new one. The JSON reports call `balanced` the `default` profile.
 
 - Among the 419 loops with the correct tonic, mode accuracy went from **89.7% to 92.4%**. No tonic or abstention changed. Exact accuracy across all 822 loops including abstentions went from **45.7% to 47.1%**.
@@ -193,6 +197,8 @@ Using eight tracks between 70 and 110 seconds long, we repeated the 56 directed 
 Scores and components for all 64 comparisons including self-matches were identical before and after optimization. On 254 recordings and 470 excerpts the [evaluation adapter](../examples/evaluate.rs) also returned identical measurements and rankings under every profile.
 
 ## Reproduction
+
+For loop tests use the [current procedure](open-loops.md#reproduce-the-comparison).
 
 Use Rust 1.87 or newer and Python 3.12 or newer, both with their standard libraries. We used Rust 1.98.1 and Python 3.14.7. Set the paths to the [GuitarSet microphone and annotation archives](README.md) and your local `fma_metadata.zip`. Run from the repository root.
 

@@ -2,6 +2,10 @@
 
 [日本語](key-stability.ja.md) · [Earlier evaluation](README.md)
 
+> **Archived loop evaluation.** The Apple Loops procedures and figures on this page are historical.
+> Exclude those recordings and derivatives from tuning, validation and regression tests.
+> Use the [current CC0 loop evaluation](open-loops.md).
+
 We compared `2ffc365` with `3b322db`. Commit `49c0114` exposes the earlier
 key matcher to aggregate chroma inputs while retaining its audio algorithm.
 
@@ -236,6 +240,8 @@ because the clips contain artificial joins. Checking across slices is
 opt-in and leaves ordinary full-track analysis and retrieval unchanged.
 
 ## Reproduction
+
+For loop tests use the [current procedure](open-loops.md#reproduce-the-comparison).
 
 Use Rust and Python 3.12 or newer. All evaluation runs offline, using
 only standard libraries. In Bash, with the input files already available,
