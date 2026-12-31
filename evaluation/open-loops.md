@@ -2,7 +2,9 @@
 
 [日本語](open-loops.ja.md) · [Evaluation index](README.md) · [Usage](../README.md)
 
-The current loop benchmark compares `2d94cfa` and `ff43afc` on the **same 59
+> This page preserves the acquisition protocol and its original results. See [v2 regression results](loop-calibration-v2.md) for the current coefficients.
+
+The original benchmark compares `2d94cfa` and `ff43afc` on the **same 59
 loops**. Both builds gave the counts below. The result depends strongly on
 the source. The 24 synthesized Pulse chord loops cover only three minor
 keys. The five Microlag loops with explicit major or minor labels include

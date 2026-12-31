@@ -2,6 +2,8 @@
 
 [English](loop-calibration.md) · [探索前の計画と全範囲](calibration-plan.ja.md) · [評価一覧](README.ja.md)
 
+> **v1 の記録**　このページの本体と再現手順は PR #4 マージ時点のものです。元の手順は `git worktree add --detach ../sonorill-v1 8bd46a9db8f19a1bf9a2302aca325ded793440d8` で切り出した作業ツリーで実行してください。[現行の v2 評価](loop-calibration-v2.ja.md)は別に記録しています。
+
 **結論は採用保留です。** 2026 年 12 月 31 日に、合成課題だけで係数を選び直しました。CC0 59 件の主音と完全一致は維持しましたが、主音と完全 5 度の低音が同程度の場合に三和音の有無を区別できなくなる例が見つかりました。候補は[評価用ファイル](calibration/locked.rs)に保存しました。[本体](../src/tonality/tuning.rs)は従来値を維持しており、本体の係数の由来に関する課題は残ります。
 
 ## 手順と独立性

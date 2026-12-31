@@ -2,6 +2,8 @@
 
 [日本語](loop-calibration.ja.md) · [Preregistered plan and full domains](calibration-plan.md) · [Evaluation index](README.md)
 
+> **Archived v1 report.** Production status and instructions below refer to the merge of PR #4. Run the original commands in a worktree created with `git worktree add --detach ../sonorill-v1 8bd46a9db8f19a1bf9a2302aca325ded793440d8`. See the [current v2 evaluation](loop-calibration-v2.md).
+
 **Adoption is on hold.** On 31 December 2026 we selected a vector using synthetic exercises alone. It maintained both tonic and exact accuracy on 59 CC0 loops but lost a distinction between a tonic supported by its triad and an equally frequent fifth in the bass. The [frozen proposal](calibration/locked.rs) remains available for study. The [library](../src/tonality/tuning.rs) retains the previous values. The provenance concern for the active values remains open.
 
 ## Sequence and independence

@@ -6,7 +6,7 @@
 
 **v0.1.0 は Rust 1.87 以上に対応します。** ソースからビルドするか、[Git タグまたはローカルパスでアプリに組み込めます](#rust-アプリに組み込む)。プレイヤーで性能を検証するまで crates.io への公開を無効にしています。
 
-キーや BPM は推定できない場合があります。[ギター録音](evaluation/tonic-artists.ja.md)でのキー完全一致は 259/360 でした。[現行のループ評価](evaluation/open-loops.ja.md)では、Pulse の合成コードが 24/24、Microlag の長短表記付き音源が 1/5 でした。いずれも未判定を分母に含めます。検索スコアは音の特徴の近さを示します。聴き手の好みは予測しません。
+キーや BPM は推定できない場合があります。[ギター録音](evaluation/tonic-artists.ja.md)でのキー完全一致は 259/360 でした。[ループ係数 v2 の検証](evaluation/loop-calibration-v2.ja.md)では、Pulse の合成コードが 24/24、Microlag の長短表記付き音源が 0/5 でした。いずれも未判定を分母に含めます。検索スコアは音の特徴の近さを示します。聴き手の好みは予測しません。
 
 ## 音源なしで試す
 
@@ -358,9 +358,9 @@ cargo run --release --frozen --example throughput
 
 ## 実録音での検証
 
-[CC0 ループの評価](evaluation/open-loops.ja.md)に、現行の音源、取得方法、8 秒未満の正解率、切れ目の変更や移調に対する安定性をまとめています。
+[ループ係数 v2 の選定と評価](evaluation/loop-calibration-v2.ja.md)には、主音と完全 5 度の票を区別する条件、短い持続低音の検証、同主調の判定が悪化した例を記録しています。
 
-[ループ係数の独立した再調整](evaluation/loop-calibration.ja.md)に、合成課題で選んだ候補と、主音と完全 5 度への加点が同じ上限に達したため採用を保留した理由を記録しています。
+[CC0 59 件の取得・検証手順](evaluation/open-loops.ja.md)と、[v1 の採用を保留した理由](evaluation/loop-calibration.ja.md)も参照できます。
 
 [主音の安定性と別アーティストの楽曲検索](evaluation/tonic-artists.ja.md)では、主音の正解と切り出し時の一致を分け、アーティストとアルバムが異なる候補から同じジャンルの曲を探した結果を示します。
 
