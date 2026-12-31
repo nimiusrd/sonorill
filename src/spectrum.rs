@@ -168,12 +168,12 @@ struct ShortPitch {
 impl ShortPitch {
     const STEP: usize = HOP / PHASES;
 
-    fn new(channels: usize, rate: u32) -> Self {
+    fn new(channels: usize, rate: u32, profile: KeyProfile) -> Self {
         Self {
             previous: vec![0.0; (HOP - Self::STEP) * channels],
             // Include the analyzer's left and right padding.
             remaining: (u64::from(rate) * SHORT_SECONDS).div_ceil(HOP as u64) + 1,
-            chroma: ChromaAccumulator::default(),
+            chroma: ChromaAccumulator::new(profile),
         }
     }
 
@@ -225,7 +225,6 @@ pub(crate) struct SpectralAnalyzer {
     pitch_window: Option<PitchWindow>,
     chroma: ChromaAccumulator,
     change: Option<SpectralChange>,
-    profile: KeyProfile,
     short: Option<Box<ShortPitch>>,
 }
 
@@ -252,12 +251,11 @@ impl SpectralAnalyzer {
             power: vec![0.0; FFT_SIZE / 2 + 1],
             window_power: vec![0.0; FFT_SIZE / 2 + 1],
             pitch_window: PitchWindow::new(rate, channels),
-            chroma: ChromaAccumulator::default(),
+            chroma: ChromaAccumulator::new(profile),
             change: (profile == KeyProfile::Recording).then(|| SpectralChange::new(rate)),
-            profile,
             short: frames
                 .is_none_or(|n| needs_short_pass(rate, n))
-                .then(|| Box::new(ShortPitch::new(channels, rate))),
+                .then(|| Box::new(ShortPitch::new(channels, rate, profile))),
         }
     }
 
@@ -391,13 +389,9 @@ impl SpectralAnalyzer {
                 );
                 short.chroma
             });
-        let tonality = self.chroma.finish(
-            frames,
-            self.rate,
-            total / stride as f64,
-            dense,
-            self.profile,
-        );
+        let tonality = self
+            .chroma
+            .finish(frames, self.rate, total / stride as f64, dense);
         if total == 0.0 {
             return (result, tonality);
         }
@@ -484,7 +478,7 @@ mod tests {
                     ordinary.add_window(&power, resolution, false);
                 }
             }
-            let expected = ordinary.finish(n as u64, rate, 0.0, Some(dense), KeyProfile::Recording);
+            let expected = ordinary.finish(n as u64, rate, 0.0, Some(dense));
             let (_, actual) = stream.finish(n as u64, &mut Texture::default());
             assert_eq!(actual, expected, "{n} frames");
         }
