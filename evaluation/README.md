@@ -4,9 +4,10 @@
 
 **Current loop evaluation.** See [complete CC0 loops](open-loops.md) for
 sources, checksum verification, the evaluation split, results below eight
-seconds and checks under rotation and transposition. Exclude Apple Loops
-and their derivatives from all tuning, validation and regression testing.
-The older loop protocols and results below are archived.
+seconds and checks under rotation and transposition.
+
+[Independent loop calibration](loop-calibration.md) documents the synthetic search
+and why a tie between two tonic candidates prevented adoption.
 
 For guitar recordings and retrieval, [tonic stability and cross-artist search](tonic-artists.md)
 includes examples using `key_edits.py` and `artist_search.py`.

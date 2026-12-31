@@ -1,5 +1,7 @@
 //! Fold spectral peaks into a track-level pitch-class distribution.
 
+mod tuning;
+
 use std::fmt;
 use std::ops::Range;
 
@@ -141,8 +143,9 @@ impl KeyCheck {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum KeyProfile {
+    #[default]
     Recording,
     Loop,
 }
@@ -161,7 +164,7 @@ impl Evidence<'_> {
         if self.profile == KeyProfile::Loop {
             // There is no cadence at the seam. A frequent bass note can
             // belong to another chord, so also look for its triad over
-            // the cycle. Pool both thirds and count the root twice.
+            // the cycle. Pool both thirds as alternatives for one chord tone.
             let bass = self.signal.bass.iter().sum::<f64>();
             let all = self.signal.roots.iter().sum::<f64>();
             if bass == 0.0 || all == 0.0 {
@@ -170,9 +173,11 @@ impl Evidence<'_> {
             let pairs = self.signal.partial.loop_support();
             return std::array::from_fn(|i| {
                 let note = |n: usize| self.signal.roots[(i + n) % 12];
-                let triad = (2.0 * note(0) + note(3) + note(4) + note(7)) / (4.0 * all);
+                let weight = tuning::ROOT_WEIGHT;
+                let triad =
+                    (weight * note(0) + note(3) + note(4) + note(7)) / ((weight + 2.0) * all);
                 let support = (triad * self.signal.bass[i] / bass).sqrt();
-                (0.25 * (support - 1.0 / 12.0)).min(0.0625) + pairs[i]
+                (tuning::TONIC_GAIN * (support - 1.0 / 12.0)).min(tuning::TONIC_LIMIT) + pairs[i]
             });
         }
 
@@ -238,21 +243,24 @@ impl Evidence<'_> {
         // leading tone in the bass can also disambiguate the flat seventh.
         let flat = c(8) + c(10);
         let sixth = (c(9) - flat).max(0.0) - (c(8) - c(9) - c(11)).max(0.0);
-        let missing = (1.0 - (c(3) + c(4)) / 0.04).max(0.0);
+        let missing = (1.0 - (c(3) + c(4)) / tuning::THIRD_FLOOR).max(0.0);
         let leading = missing * (bass(11) - bass(8)).max(0.0);
-        let mixed = (c(3).min(c(4)) / 0.04).min(1.0);
+        let mixed = (c(3).min(c(4)) / tuning::MIXED_FLOOR).min(1.0);
         // A clear third takes precedence over a conflicting sixth (e.g.
-        // Dorian). Fade the extra evidence as resolved peaks explain 3/8
-        // to 1/2 of window power, unless the third is absent altogether.
+        // Dorian). Fade the extra evidence as peaks explain more
+        // of the window power, unless the third is absent altogether.
         let coverage = signal.partial.pitched / windows;
-        let diffuse = (4.0 - 8.0 * coverage).clamp(0.0, 1.0);
-        let support = bass(4) - bass(3) + missing.max(diffuse) * sixth;
-        let independent = (1.0 - mixed) * 2.0 * support;
+        let diffuse = fade(coverage, tuning::MODE_START, tuning::MODE_END);
+        let support = bass(4) - bass(3) + missing.max(diffuse) * tuning::SIXTH_WEIGHT * sixth;
+        let independent = (1.0 - mixed) * tuning::MODE_GAIN * support;
 
         // A major third can also come from the tonic's fifth harmonic.
         // Discount it only with both thirds and a flat sixth or seventh.
-        let conflict = 0.25 * (mixed * diffuse).powi(2) * (flat / 0.04).min(1.0);
-        (independent + leading - conflict).clamp(-0.25, 0.25)
+        let conflict = tuning::CONFLICT_GAIN
+            * (mixed * diffuse).powi(tuning::CONFLICT_POWER)
+            * (flat / tuning::COLOR_FLOOR).min(1.0);
+        (independent + tuning::LEADING_WEIGHT * leading - conflict)
+            .clamp(-tuning::MODE_LIMIT, tuning::MODE_LIMIT)
     }
 }
 
@@ -268,12 +276,23 @@ pub(crate) fn needs_short_pass(rate: u32, frames: u64) -> bool {
     (minimum_key_frames(rate)..SHORT_SECONDS * u64::from(rate)).contains(&frames)
 }
 
-fn short_weight(seconds: f64) -> f64 {
-    ((SHORT_SECONDS as f64 - seconds) / 2.0).clamp(0.0, 1.0)
+fn fade(value: f64, start: f64, end: f64) -> f64 {
+    ((end - value) / (end - start)).clamp(0.0, 1.0)
+}
+
+impl KeyProfile {
+    fn short_weight(self, seconds: f64) -> f64 {
+        let width = match self {
+            Self::Recording => 2.0,
+            Self::Loop => tuning::FADE_SECONDS,
+        };
+        ((SHORT_SECONDS as f64 - seconds) / width).clamp(0.0, 1.0)
+    }
 }
 
 #[derive(Default)]
 pub(crate) struct ChromaAccumulator {
+    profile: KeyProfile,
     weights: [f64; 12],
     roots: [f64; 12],
     ending: [f64; 12],
@@ -284,6 +303,13 @@ pub(crate) struct ChromaAccumulator {
 }
 
 impl ChromaAccumulator {
+    pub(crate) fn new(profile: KeyProfile) -> Self {
+        Self {
+            profile,
+            ..Self::default()
+        }
+    }
+
     // A prominent bass note may itself be the dominant. Compare its share
     // in the bass with the share of fifths actually built on that pitch.
     // IV and V in the bass support a key, a flat second opposes both modes.
@@ -325,8 +351,12 @@ impl ChromaAccumulator {
         // A peak crossing the floor in a neighboring window should not
         // disappear abruptly from the short-excerpt estimate. Keep the
         // original hard floor for the reported chroma and long tracks.
-        let floor = if dense { threshold * 0.5 } else { threshold };
-        // At most 200 peaks (100 in the ordinary pass), by increasing frequency.
+        let (soft, bass_floor) = match self.profile {
+            KeyProfile::Recording => (0.5, 0.025),
+            KeyProfile::Loop => (tuning::DENSE_FLOOR, tuning::BASS_FLOOR),
+        };
+        let floor = if dense { threshold * soft } else { threshold };
+        // Visit accepted peaks by increasing frequency.
         self.peaks.clear();
         let mut folded = [0.0; 12];
         let mut bass = None;
@@ -363,7 +393,7 @@ impl ChromaAccumulator {
             let tuning = 1.0 - 4.0 * (midi - note).powi(2);
             let weight = if overtone { 0.02 } else { 1.0 };
             let support = if dense {
-                (center / threshold - 0.5).min(1.0)
+                (center / threshold - soft).min(1.0)
             } else {
                 1.0
             };
@@ -371,7 +401,7 @@ impl ChromaAccumulator {
             let class = note as usize % 12;
             folded[class] += evidence;
             // Peaks arrive low to high. Ignore weak leakage below a chord.
-            if bass.is_none() && evidence >= 0.025 {
+            if bass.is_none() && evidence >= bass_floor {
                 bass = Some(class);
             }
         }
@@ -406,7 +436,6 @@ impl ChromaAccumulator {
         rate: u32,
         reference_power: f64,
         dense: Option<Self>,
-        profile: KeyProfile,
     ) -> Tonality {
         let total: f64 = self.weights.iter().sum();
         // Don't normalize a tiny amount of stop-band leakage to full scale.
@@ -422,7 +451,7 @@ impl ChromaAccumulator {
             };
         }
         let seconds = frames as f64 / f64::from(rate);
-        let weight = short_weight(seconds);
+        let weight = self.profile.short_weight(seconds);
         let mut distribution = chroma;
         if let Some(extra) = dense.filter(|_| weight > 0.0) {
             self.blend(&extra, weight);
@@ -434,7 +463,7 @@ impl ChromaAccumulator {
         let evidence = Evidence {
             signal: &self,
             seconds,
-            profile,
+            profile: self.profile,
         };
         Tonality {
             chroma,
@@ -443,7 +472,7 @@ impl ChromaAccumulator {
     }
 
     // The dense pass visits each phase once. Scale by the number of
-    // phases before cross-fading from six to eight seconds.
+    // phases before cross-fading to the ordinary pass.
     fn blend(&mut self, dense: &Self, weight: f64) {
         let mix = |a: f64, b: f64| (1.0 - weight) * a + weight * (b / PHASES as f64);
         for i in 0..12 {
@@ -487,15 +516,20 @@ impl ChromaAccumulator {
             let minor = (major + 9) % 12;
             let scale = [0, 2, 4, 5, 7, 9, 11].map(|i| chroma[(major + i) % 12]);
             let shared = scale.iter().sum::<f64>();
-            let concentration = (10.0 * shared - 9.0).clamp(0.0, 1.0);
+            let concentration =
+                (tuning::SCALE_SLOPE * shared - (tuning::SCALE_SLOPE - 1.0)).clamp(0.0, 1.0);
             // In a progression both tonics may get equal time. As all
             // seven degrees become clear, also compare bass support for
             // IV and V (F and G vs D and E). A missing degree keeps this
             // term out of isolated chords and pentatonic figures.
-            let complete = (scale.into_iter().fold(1.0, f64::min) / 0.05).min(1.0);
+            let complete = (scale.into_iter().fold(1.0, f64::min) / tuning::DEGREE_FLOOR).min(1.0);
             let contrast = |n: usize| self.bass[(major + n) % 12] - self.bass[(minor + n) % 12];
-            let support = (contrast(0) + chords * complete * (contrast(5) + contrast(7))) / total;
-            concentration * (0.25 * support).clamp(-0.1, 0.1)
+            let support = (contrast(0)
+                + chords * complete * tuning::CHORD_WEIGHT * (contrast(5) + contrast(7)))
+                / total;
+            concentration
+                * (tuning::RELATIVE_GAIN * support)
+                    .clamp(-tuning::RELATIVE_LIMIT, tuning::RELATIVE_LIMIT)
         })
     }
 
@@ -506,11 +540,12 @@ impl ChromaAccumulator {
 
             // A flat seventh can belong to a dominant seventh chord.
             // Let it favor minor only in a riff with a strong tonic and
-            // no clear third of either kind. Fade at 4% of chroma.
+            // no clear third of either kind.
             let thirds = chroma[(i + 3) % 12] + chroma[(i + 4) % 12];
-            let missing = (1.0 - thirds / 0.04).max(0.0);
-            let seventh = (chroma[(i + 10) % 12] / 0.04).min(1.0);
-            let parallel = (0.25 * chroma[i]).min(0.1) * missing * seventh;
+            let missing = (1.0 - thirds / tuning::THIRD_FLOOR).max(0.0);
+            let seventh = (chroma[(i + 10) % 12] / tuning::SEVENTH_FLOOR).min(1.0);
+            let parallel =
+                (tuning::SEVENTH_GAIN * chroma[i]).min(tuning::SEVENTH_LIMIT) * missing * seventh;
             major[i] -= parallel;
             minor[i] += parallel;
         }
@@ -567,8 +602,8 @@ impl PartialChords {
     }
 
     // Shrink the vote when a few pairs stand out in a largely monophonic signal.
-    fn pair_mass(&self) -> f64 {
-        self.pairs.iter().sum::<f64>() + 0.2 * self.amplitude
+    fn pair_mass(&self, shrink: f64) -> f64 {
+        self.pairs.iter().sum::<f64>() + shrink * self.amplitude
     }
 
     fn coverage(&self) -> f64 {
@@ -601,25 +636,25 @@ impl PartialChords {
     }
 
     fn loop_support(&self) -> [f64; 12] {
-        let mass = self.pair_mass();
+        let mass = self.pair_mass(tuning::PAIR_SHRINK);
         if mass == 0.0 {
             return [0.0; 12];
         }
         // Where peaks explain little of the power, check which notes
-        // actually sounded together. Fade out from 25% to 50% coverage.
-        let diffuse = (2.0 - 4.0 * self.coverage()).clamp(0.0, 1.0);
+        // actually sounded together. Fade out as coverage improves.
+        let diffuse = fade(self.coverage(), tuning::PAIR_START, tuning::PAIR_END);
         std::array::from_fn(|i| {
             let pair = |n: usize| self.pairs[(i + n) % 12] / mass;
             // For C, pairs rooted on C support the tonic, while pairs
-            // on F may explain C as their fifth. Give half the vote to
-            // G over E, the two possible dominants in C major / A minor.
-            let contrast = pair(0) - pair(5) + 0.5 * (pair(7) - pair(4));
-            diffuse * (0.5 * contrast).clamp(-0.0625, 0.0625)
+            // on F may explain C as their fifth. Also compare
+            // G and E, the two possible dominants in C major / A minor.
+            let contrast = pair(0) - pair(5) + tuning::DOMINANT_WEIGHT * (pair(7) - pair(4));
+            diffuse * (tuning::PAIR_GAIN * contrast).clamp(-tuning::PAIR_LIMIT, tuning::PAIR_LIMIT)
         })
     }
 
     fn refine(&self, major: &mut [f64; 12], minor: &mut [f64; 12], seconds: f64) {
-        if short_weight(seconds) == 0.0 || self.amplitude == 0.0 {
+        if KeyProfile::Recording.short_weight(seconds) == 0.0 || self.amplitude == 0.0 {
             return;
         }
         // Uniform voicings already give the profiles and cadence good
@@ -629,12 +664,12 @@ impl PartialChords {
         let total = self.cardinality.iter().sum::<f64>();
         let share = peak / total;
         let variable = (3.0 - 4.0 * share).clamp(0.0, 1.0);
-        let short = short_weight(seconds);
+        let short = KeyProfile::Recording.short_weight(seconds);
         // Where peaks account for little power, missing chord tones
         // are weak counter-evidence. A smooth penalty reaches one at
         // half coverage and falls to 1/16 at three quarters.
         let missing = (2.0 * (1.0 - self.coverage())).powi(4);
-        let mass = self.pair_mass();
+        let mass = self.pair_mass(0.2);
         for (i, score) in major.iter_mut().enumerate() {
             let j = (i + 9) % 12;
             // For C major / A minor, contrast pairs starting on E and G
@@ -661,12 +696,6 @@ impl PartialChords {
 const MAJOR: [f64; 12] = [3.75, 0.0, 2.0, 0.0, 3.0, 2.0, 0.0, 3.5, 0.0, 2.0, 0.0, 2.0];
 const MINOR: [f64; 12] = [3.75, 0.0, 2.0, 3.0, 0.0, 2.0, 0.0, 3.5, 2.0, 0.0, 1.5, 1.0];
 
-// The cut in a cycle has no cadential meaning. Favor a recurring tonic
-// and fifth in major, or the minor third and flat seventh in minor.
-// Allow a flat seventh in major riffs and allow a raised seventh in minor.
-const LOOP_MAJOR: [f64; 12] = [5.0, 0.0, 2.0, 0.0, 3.0, 2.0, 0.0, 4.0, 0.0, 1.5, 1.25, 2.0];
-const LOOP_MINOR: [f64; 12] = [5.0, 0.0, 1.5, 3.5, 0.0, 2.0, 0.0, 3.0, 1.5, 0.0, 2.5, 0.5];
-
 fn centered(values: &[f64; 12]) -> ([f64; 12], f64) {
     let mean = values.iter().sum::<f64>() / 12.0;
     let deviations = values.map(|v| v - mean);
@@ -692,8 +721,14 @@ fn estimate_key(chroma: &[f64; 12], audio: Option<Evidence<'_>>) -> Option<(Key,
     // correlation, which would otherwise amplify tiny deviations.
     let (_, spread) = centered(chroma);
     let strongest = chroma.iter().copied().fold(0.0, f64::max);
-    let short = audio.map_or(0.0, |a| short_weight(a.seconds));
-    let minimum = (strongest * 0.08).max(0.04) * (1.0 - 0.25 * short);
+    let cycle = audio.is_some_and(|a| a.profile == KeyProfile::Loop);
+    let short = audio.map_or(0.0, |a| a.profile.short_weight(a.seconds));
+    let (relief, increment) = if cycle {
+        (tuning::MINIMUM_RELIEF, tuning::ROOT_INCREMENT)
+    } else {
+        (0.25, 0.1)
+    };
+    let minimum = (strongest * 0.08).max(0.04) * (1.0 - relief * short);
     let prominent = chroma.iter().filter(|&&x| x >= minimum).count();
     if spread < 0.08 || prominent < 3 {
         return None;
@@ -703,7 +738,7 @@ fn estimate_key(chroma: &[f64; 12], audio: Option<Evidence<'_>>) -> Option<(Key,
         // Compress sustained bass and lead lines after counting simultaneous notes.
         // A slightly larger exponent gives less influence to weak peaks
         // in short clips, where a single stray note can affect the profile.
-        (signal.roots.map(|v| v.powf(0.4 + 0.1 * short)), 0.0)
+        (signal.roots.map(|v| v.powf(0.4 + increment * short)), 0.0)
     } else {
         // A pooled histogram has lost the co-occurrences and the ending.
         // Give the tonic more weight in broad distributions.
@@ -714,9 +749,8 @@ fn estimate_key(chroma: &[f64; 12], audio: Option<Evidence<'_>>) -> Option<(Key,
     if norm == 0.0 {
         return None;
     }
-    let cycle = audio.is_some_and(|a| a.profile == KeyProfile::Loop);
     let (maj, min) = if cycle {
-        (LOOP_MAJOR, LOOP_MINOR)
+        (tuning::LOOP_MAJOR, tuning::LOOP_MINOR)
     } else {
         (MAJOR, MINOR)
     };
@@ -1055,20 +1089,25 @@ mod tests {
             let pitch = |n: usize| (i + n) % 12;
             let mut signal = PartialChords::default();
             let mut folded = [0.0; 12];
-            folded[i] = 0.125;
-            folded[pitch(7)] = 0.125;
+            folded[i] = tuning::PAIR_START / 2.0;
+            folded[pitch(7)] = tuning::PAIR_START / 2.0;
             signal.add(folded, 2.0);
             let full = signal.loop_support();
-            assert_eq!(full[i], 0.0625);
-            assert_eq!(full[pitch(7)], -0.0625);
-            // Same pair in a clearer signal. Leave the decision to the
-            // existing profiles when peaks cover half the window power.
-            let mut clearer = PartialChords::default();
-            clearer.add(folded.map(|x| 1.5 * x), 1.0);
-            assert_eq!(clearer.loop_support(), full.map(|x| 0.5 * x));
-            let mut clear = PartialChords::default();
-            clear.add(folded.map(|x| 2.0 * x), 1.0);
-            assert_eq!(clear.loop_support(), [0.0; 12]);
+            assert_eq!(full[i], tuning::PAIR_LIMIT);
+            assert_eq!(full[pitch(7)], -tuning::PAIR_LIMIT);
+            // Preserve the two endpoints and the half-strength midpoint
+            // when the coverage range changes.
+            let at = |coverage: f64| {
+                let mut clearer = PartialChords::default();
+                let mut peaks = [0.0; 12];
+                peaks[i] = coverage / 2.0;
+                peaks[pitch(7)] = coverage / 2.0;
+                clearer.add(peaks, 1.0);
+                clearer.loop_support()
+            };
+            let middle = (tuning::PAIR_START + tuning::PAIR_END) / 2.0;
+            assert_eq!(at(middle), full.map(|x| 0.5 * x));
+            assert_eq!(at(tuning::PAIR_END), [0.0; 12]);
         }
     }
 
@@ -1093,7 +1132,7 @@ mod tests {
             signal.roots[pitch(7)] = 1.0;
             signal.roots[pitch(3)] = 1.0;
             let minor = votes(&signal);
-            assert_eq!(minor[i], 0.0625);
+            assert_eq!(minor[i], tuning::TONIC_LIMIT);
             assert!(minor[i] > minor[pitch(7)]);
             assert!(minor[pitch(3)] < 0.0);
             signal.roots.swap(pitch(3), pitch(4));
@@ -1198,10 +1237,10 @@ mod tests {
             }
             .parallel_support(&c, 0)
         };
-        signal.partial.pitched = 0.375;
+        signal.partial.pitched = tuning::MODE_START;
         assert_eq!(support(&signal, 0.0), 0.0);
         assert!(support(&signal, 0.1) < 0.0);
-        signal.partial.pitched = 0.5;
+        signal.partial.pitched = tuning::MODE_END;
         assert_eq!(support(&signal, 0.1), 0.0);
     }
 
@@ -1218,13 +1257,15 @@ mod tests {
         };
         assert_eq!(signal.loop_evidence(&chroma(0.0)), [0.0; 12]);
         signal.bass[0] = 1.0;
-        assert_eq!(signal.loop_evidence(&chroma(0.0))[0], 0.1);
-        assert!((signal.loop_evidence(&chroma(0.05))[0] - 0.05).abs() < 1e-12);
-        assert_eq!(signal.loop_evidence(&chroma(0.15))[0], 0.0);
+        let limit = tuning::RELATIVE_LIMIT;
+        let width = 1.0 / tuning::SCALE_SLOPE;
+        assert_eq!(signal.loop_evidence(&chroma(0.0))[0], limit);
+        assert!((signal.loop_evidence(&chroma(width / 2.0))[0] - limit / 2.0).abs() < 1e-12);
+        assert_eq!(signal.loop_evidence(&chroma(1.5 * width))[0], 0.0);
         signal.bass[9] = 1.0;
         assert_eq!(signal.loop_evidence(&chroma(0.0))[0], 0.0);
         signal.bass[0] = 0.0;
-        assert_eq!(signal.loop_evidence(&chroma(0.0))[0], -0.1);
+        assert_eq!(signal.loop_evidence(&chroma(0.0))[0], -limit);
     }
 
     #[test]
@@ -1240,7 +1281,9 @@ mod tests {
         signal.partial.cardinality[1] = 1.0;
         assert_eq!(signal.loop_evidence(&scale)[0], 0.0);
         signal.partial.cardinality[3] = 1.0;
-        assert!((signal.loop_evidence(&scale)[0] - 1.0 / 24.0).abs() < 1e-12);
+        let vote = (tuning::CHORD_WEIGHT * tuning::RELATIVE_GAIN / 6.0).min(tuning::RELATIVE_LIMIT);
+        assert!(vote > 0.0);
+        assert!((signal.loop_evidence(&scale)[0] - vote).abs() < 1e-12);
         scale[0] += scale[11];
         scale[11] = 0.0;
         assert_eq!(signal.loop_evidence(&scale)[0], 0.0);
@@ -1263,9 +1306,14 @@ mod tests {
         };
         for third in [3, 4] {
             assert_eq!(adjust(third, 0.0, 0.0), 0.0);
-            assert_eq!(adjust(third, 0.0, 0.08), 0.1);
-            assert_eq!(adjust(third, 0.02, 0.02), 0.025);
-            assert_eq!(adjust(third, 0.04, 0.08), 0.0);
+            let clear = tuning::THIRD_FLOOR;
+            let seventh = tuning::SEVENTH_FLOOR;
+            assert_eq!(adjust(third, 0.0, 2.0 * seventh), tuning::SEVENTH_LIMIT);
+            assert_eq!(
+                adjust(third, clear / 2.0, seventh / 2.0),
+                tuning::SEVENTH_LIMIT / 4.0
+            );
+            assert_eq!(adjust(third, clear, 2.0 * seventh), 0.0);
         }
     }
 
