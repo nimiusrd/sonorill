@@ -666,8 +666,10 @@ access, memory and playback under load separately in the host application.
 
 [The CC0 loop evaluation](evaluation/open-loops.md) lists the current
 sources, preparation steps, accuracy below eight seconds and stability
-under rotation and transposition. The older reports below include retired
-loop protocols and results. Exclude them from tuning, validation and regression tests.
+under rotation and transposition.
+
+[Independent loop calibration](evaluation/loop-calibration.md) documents the synthetic search
+and why a tie between two tonic candidates prevented adoption.
 
 [Tonic stability and cross-artist search](evaluation/tonic-artists.md)
 separates accuracy from consistency across edits and measures same-genre
