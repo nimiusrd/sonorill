@@ -13,7 +13,7 @@ include = [
     "/Cargo.toml", "/Cargo.lock", "/LICENSE-MIT", "/LICENSE-APACHE",
     "/README.md", "/README.ja.md",
     "/src/**/*.rs", "/tests/*.rs", "/examples/*.rs",
-    "/evaluation/*.md", "/evaluation/*.py",
+    "/evaluation/*.md", "/evaluation/*.py", "/evaluation/calibration/*.rs",
 ]
 categories = ["multimedia::audio", "command-line-utilities"]
 keywords = ["audio", "analysis", "spectrum", "waveform", "wav"]
