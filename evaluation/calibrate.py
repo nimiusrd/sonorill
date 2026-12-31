@@ -39,7 +39,7 @@ def instrument(source):
     return replace_once(source, start, "trial::reference(reference_power);\n" + start)
 
 
-def stage(dst, action, baseline):
+def stage(dst, action, baseline, *, driver=None):
     search = action in ("audit", "search")
     if baseline and search:
         raise ValueError("No git input is allowed for calibration")
@@ -85,7 +85,7 @@ mod measure;
 fn main() { measure::run(&std::env::args().nth(1).unwrap()); }
 """
     with (dst / "lib.rs").open("a", encoding="utf-8") as file:
-        file.write("\nmod corpus;\n" + main)
+        file.write("\nmod corpus;\n" + (main if driver is None else driver))
 
 
 def run(action, jobs=1, baseline=False):

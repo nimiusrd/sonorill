@@ -111,7 +111,7 @@ def shifted_match(original, shifted, steps, tonic_only):
     return shifted.split()[0] == expected if tonic_only else shifted == f"{expected} {mode}"
 
 
-def compare(path, reference, short, builds):
+def reports(path, reference, short, builds):
     # cycle_report fails on any difference in the full JSON, even for an unknown key.
     with wave.open(str(path), "rb") as source:
         clips = list(rotations(source, 3))
@@ -122,7 +122,12 @@ def compare(path, reference, short, builds):
         batch = ([(reference, clip) for clip in clips] if steps == 0 else
                  [transpose(clip, reference, steps) for clip in halves])
         for version, cli in builds.items():
-            yield version, steps, batch[0][0], cycle_report(batch, cli)["key"], len(batch) - 1
+            yield version, steps, batch[0][0], cycle_report(batch, cli), len(batch) - 1
+
+
+def compare(path, reference, short, builds):
+    for version, steps, ref, report, seams in reports(path, reference, short, builds):
+        yield version, steps, ref, report["key"], seams
 
 
 def evaluate(manifests, builds):
