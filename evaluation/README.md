@@ -2,12 +2,10 @@
 
 [日本語](README.ja.md)
 
-**Current loop evaluation.** See [complete CC0 loops](open-loops.md) for
-sources, checksum verification, the evaluation split, results below eight
-seconds and checks under rotation and transposition.
-
-[Independent loop calibration](loop-calibration.md) documents the synthetic search
-and why a tie between two tonic candidates prevented adoption.
+[Loop calibration v2](loop-calibration-v2.md) covers the tonic and fifth
+constraint, short pedal validation and regressions on parallel keys.
+See also the [59-loop CC0 protocol](open-loops.md) and the
+[reason for holding v1](loop-calibration.md).
 
 For guitar recordings and retrieval, [tonic stability and cross-artist search](tonic-artists.md)
 includes examples using `key_edits.py` and `artist_search.py`.

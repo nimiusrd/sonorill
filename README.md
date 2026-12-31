@@ -13,8 +13,8 @@ while we evaluate performance in a player.
 
 Key and tempo estimates can be absent. Exact keys matched for 259 of 360
 [guitar recordings](evaluation/tonic-artists.md). In the
-[current loop evaluation](evaluation/open-loops.md), keys matched for 24 of
-24 synthesized Pulse chord loops and 1 of 5 Microlag loops with explicit
+[v2 loop evaluation](evaluation/loop-calibration-v2.md), keys matched for 24 of
+24 synthesized Pulse chord loops and 0 of 5 Microlag loops with explicit
 major or minor labels. These counts include unknowns as misses.
 Search scores describe
 audio similarity. They do not predict a listener's preferences.
@@ -664,12 +664,10 @@ access, memory and playback under load separately in the host application.
 
 ## Accuracy on recordings
 
-[The CC0 loop evaluation](evaluation/open-loops.md) lists the current
-sources, preparation steps, accuracy below eight seconds and stability
-under rotation and transposition.
-
-[Independent loop calibration](evaluation/loop-calibration.md) documents the synthetic search
-and why a tie between two tonic candidates prevented adoption.
+[Loop calibration v2](evaluation/loop-calibration-v2.md) covers the tonic and fifth
+constraint, short pedal validation and regressions on parallel keys.
+See also the [59-loop CC0 protocol](evaluation/open-loops.md) and the
+[reason for holding v1](evaluation/loop-calibration.md).
 
 [Tonic stability and cross-artist search](evaluation/tonic-artists.md)
 separates accuracy from consistency across edits and measures same-genre
