@@ -13,6 +13,7 @@ from pathlib import Path
 
 from margin_lock import selected_edits
 from mode_patch import edits
+from seventh_lock import selected_edits as seventh_edits
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,8 +28,17 @@ def replace_once(text, old, new):
     return text.replace(old, new)
 
 
+def before_seventh(source):
+    """Restore the #9 estimator before replaying an earlier comparison."""
+    if "mod rescore;" in source:
+        for before, after in reversed(seventh_edits()):
+            source = replace_once(source, after, before)
+    return source
+
+
 def historical_loop(source):
-    """Undo both post-v2 decisions when replaying the original searches."""
+    """Undo post-v2 decisions when replaying the original searches."""
+    source = before_seventh(source)
     if "audio.triad_support(" in source:
         for before, after in reversed(selected_edits()):
             source = replace_once(source, after, before)
@@ -70,7 +80,8 @@ def stage(dst, action, baseline, *, driver=None):
     else:
         for path in (ROOT / "src").rglob("*.rs"):
             name = path.relative_to(ROOT / "src")
-            if name == Path("main.rs") or (search and name in (PARAMS, Path("tonality/triads.rs"))):
+            if name == Path("main.rs") or (search and name in (
+                    PARAMS, Path("tonality/triads.rs"), Path("tonality/rescore.rs"))):
                 continue
             target = dst / name
             target.parent.mkdir(parents=True, exist_ok=True)

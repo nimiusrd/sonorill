@@ -601,9 +601,11 @@ the relative strength of the sixths. Where both thirds occur, a flat
 sixth or seventh can help discount a possible harmonic of the tonic.
 When a brief third sounds with the selected tonic and fifth, the estimator
 reduces the influence of a conflicting sixth. If the mode still stands,
-a clear triad can challenge the original score gap on its own. The two
-votes do not add up. These adjustments preserve the selected tonic,
-abstentions and public chroma.
+a clear triad can challenge the original score gap on its own. If an initial
+minor decision survives both comparisons, a clear major third persisting
+across adjacent windows after overtone suppression can weaken the influence
+of a flat seventh. Each comparison uses the original gap independently.
+These adjustments preserve the selected tonic, abstentions and public chroma.
 
 In Rust, call `Tonality::from_loop(sample_rate, channels, &pcm)?` on interleaved
 `f32` samples. The input stays in place. `sonorill::loop_wav_key(reader)?` and
@@ -668,10 +670,16 @@ access, memory and playback under load separately in the host application.
 
 ## Accuracy on recordings
 
-[Reconsidering the mode at a fixed tonic](evaluation/loop-margin.md) increased
-parallel exact matches from 4,258 to 4,669 of 12,288 new synthetic loops.
-With one major third and a flat sixth, matches rose from 63 to 98 of 1,536.
-The subset with a flat seventh as well stayed at 0/768.
+[A brief major third against a flat seventh](evaluation/loop-seventh.md)
+reports 59→117 exact matches on 3,072 synthetic loops with one major third,
+a flat sixth and a flat seventh. Accuracy remains low at 3.81%. Parallel major
+matches rose from 6,366 to 7,031 of 23,040. Tonics and abstentions did not
+change. CC0 exact matches stayed at 24/29.
+
+[Reconsidering the mode at a fixed tonic](evaluation/loop-margin.md) previously
+raised parallel matches from 4,258 to 4,669 on 12,288 other synthetic loops.
+The 768 cases with a single major third, flat sixth and flat seventh had zero
+matches then. The new comparison recovers ten of those cases.
 
 [The previous parallel loop study](evaluation/loop-mode.md) examines a brief third against a conflicting sixth.
 On 13,824 held-out examples from six families, exact matches rose from 5,873

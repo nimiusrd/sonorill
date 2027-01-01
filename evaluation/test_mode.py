@@ -90,6 +90,11 @@ class ModeTests(unittest.TestCase):
                          "d0a7aa5726510fc6b861008c85880b7729c28112fdb8100fedc8e126b41c9165")
         for before, after in selected_edits():
             original = replace_once(original, before, after)
+        from margin_lock import SOURCE
+        from seventh_lock import selected_edits as seventh_edits
+        self.assertEqual(sha256(original.encode()).hexdigest(), SOURCE)
+        for before, after in seventh_edits():
+            original = replace_once(original, before, after)
         self.assertEqual(source, original)
 
     def test_borrowed_sixths_keep_both_modes_across_gain_transposition_and_seam(self):
