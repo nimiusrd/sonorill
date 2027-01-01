@@ -1,5 +1,6 @@
 //! Fold spectral peaks into a track-level pitch-class distribution.
 
+mod rescore;
 mod triads;
 mod tuning;
 
@@ -327,6 +328,7 @@ pub(crate) struct ChromaAccumulator {
     bass: [f64; 12],
     partial: PartialChords,
     triads: triads::Triads,
+    sustained: rescore::Sustained,
     peak_power: f64,
     peaks: Vec<(f64, f64)>,
 }
@@ -371,6 +373,10 @@ impl ChromaAccumulator {
     pub(crate) fn add_window(&mut self, power: &[f64], bin_hz: f64, dense: bool) -> [f64; 12] {
         let total: f64 = power.iter().sum();
         if total == 0.0 {
+            // Silence interrupts a run, including in the dense pass.
+            if self.profile == KeyProfile::Loop {
+                self.sustained.add(&[0.0; 12], 0.0);
+            }
             return [0.0; 12];
         }
         // Ignore diffuse energy and sidelobes of dominant tones, especially
@@ -457,6 +463,7 @@ impl ChromaAccumulator {
         }
         if self.profile == KeyProfile::Loop {
             self.triads.add(&folded, level * level);
+            self.sustained.add(&folded, level * level);
         }
         self.partial.add(folded, level * level);
         strengths
@@ -527,6 +534,7 @@ impl ChromaAccumulator {
         self.partial.pitched = mix(self.partial.pitched, dense.partial.pitched);
         if self.profile == KeyProfile::Loop {
             self.triads.blend(&dense.triads, weight);
+            self.sustained.blend(&dense.sustained, weight);
         }
     }
 
@@ -576,11 +584,7 @@ impl ChromaAccumulator {
             // A flat seventh can belong to a dominant seventh chord.
             // Let it favor minor only in a riff with a strong tonic and
             // no clear third of either kind.
-            let thirds = chroma[(i + 3) % 12] + chroma[(i + 4) % 12];
-            let missing = (1.0 - thirds / tuning::THIRD_FLOOR).max(0.0);
-            let seventh = (chroma[(i + 10) % 12] / tuning::SEVENTH_FLOOR).min(1.0);
-            let parallel =
-                (tuning::SEVENTH_GAIN * chroma[i]).min(tuning::SEVENTH_LIMIT) * missing * seventh;
+            let parallel = rescore::penalty(chroma, i);
             major[i] -= parallel;
             minor[i] += parallel;
         }
@@ -854,6 +858,13 @@ fn estimate_key(chroma: &[f64; 12], audio: Option<Evidence<'_>>) -> Option<(Key,
         // the simultaneous triad to the sixth it already discounted.
         let advantage = if cycle && advantage < 0.01 {
             audio.triad_support(chroma, root, rival) - gap
+        } else {
+            advantage
+        };
+        // A new comparison replaces the original gap. Never add either
+        // of the earlier challenges or undo an accepted reversal.
+        let advantage = if cycle && rival == Mode::Major && advantage < 0.01 {
+            rescore::major_margin(audio, chroma, root, gap)
         } else {
             advantage
         };

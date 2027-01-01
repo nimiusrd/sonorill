@@ -158,7 +158,7 @@ class MarginTests(unittest.TestCase):
     def test_stability_driver_against_actual_mode_changes(self):
         # Exercise both compiled drivers on one training cell in every key.
         # No Git history, holdout or external recordings are needed in CI.
-        from calibrate import replace_once
+        from calibrate import before_seventh, replace_once
         from margin_build import driver
         from margin_lock import selected_edits
         from mode_build import ESTIMATOR, library, runner
@@ -170,7 +170,7 @@ class MarginTests(unittest.TestCase):
             stage_corpus(work, False)
             old = work / "old"
             shutil.copytree(ROOT / "src", old / "src")
-            source = (old / ESTIMATOR).read_text(encoding="utf-8")
+            source = before_seventh((old / ESTIMATOR).read_text(encoding="utf-8"))
             for a, b in reversed(selected_edits()):
                 source = replace_once(source, b, a)
             (old / ESTIMATOR).write_text(source, encoding="utf-8")

@@ -661,3 +661,29 @@ fn one_brief_third_survives_a_longer_borrowed_sixth_and_a_flat_seventh() {
         }
     }
 }
+
+#[test]
+fn a_brief_third_without_its_fifth_can_outweigh_a_flat_seventh() {
+    for (index, &tonic) in PITCH_CLASSES.iter().enumerate() {
+        let root = 48 + index as u8;
+        for (third, mode) in [(4, Mode::Major), (3, Mode::Minor)] {
+            // Only the third changes. Neither loop sounds the third and
+            // the fifth together. Both retain the flat sixth and seventh.
+            let pair = [root, root + 7];
+            let mut pcm = loop_tones(&pair, 7_350);
+            pcm.extend(loop_tones(&[root, root + third], 3_675));
+            for (step, frames) in [(8, 1_837), (2, 3_675), (10, 7_350), (5, 7_350)] {
+                pcm.extend(loop_tones(&[root, root + 7, root + step], frames));
+            }
+            pcm.extend(loop_tones(&pair, 14_700));
+            let expected = Some(Key { tonic, mode });
+            for gain in [1.0, 0.125] {
+                let mut samples: Vec<_> = pcm.iter().map(|x| x * gain).collect();
+                let result = Tonality::from_loop(11_025, 1, &samples).unwrap();
+                assert_eq!(result.key, expected, "{result:?}");
+                samples.rotate_left(8_001);
+                assert_eq!(Tonality::from_loop(11_025, 1, &samples).unwrap(), result);
+            }
+        }
+    }
+}

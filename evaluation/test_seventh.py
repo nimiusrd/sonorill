@@ -110,3 +110,93 @@ class SeventhTests(unittest.TestCase):
         self.assertEqual(select(pool, failures), "peak")
         pool["shared_either"] = proposal(2, 10)
         self.assertEqual(select(pool, failures), "shared_either")
+
+    def test_runner_order_and_confidence_are_verified_in_the_report(self):
+        from hashlib import sha256
+        from seventh_tables import verified_rows
+        ids = ("parallel-00/2/M/short/4", "parallel-00/10/M/short/4", "parallel-00/0/m/short/0")
+        logs = {i: dict(target="C major", baseline=[None, 0], trial=["C minor", 10]) for i in reversed(ids)}
+        digest = sha256("".join(f"{i}\tC major\t\t0\tC minor\t10\n" for i in ids).encode()).hexdigest()
+        run = dict(rows=logs, output=digest)
+        self.assertEqual(tuple(verified_rows(run, ["trial"])), ids)
+        logs[ids[1]]["trial"][1] += 1
+        with self.assertRaises(ValueError):
+            verified_rows(run, ["trial"])
+
+    def test_pitch_contributions_must_reconstruct_the_score(self):
+        from seventh_trace import decompose
+        import json
+
+        # Three prominent notes, one admissible triad and no rival.
+        bins = [0.4, 0, 0, 0, 0.3, 0, 0, 0.3, 0, 0, 0, 0]
+        a, b = json.dumps([1.] + [0.] * 11), json.dumps([0.] * 12)
+        events = dict(input=["3", "0.04", json.dumps(bins)], profile=[a, b], scored=[a, b],
+                      top=["1", "-inf"], before=["0", "Major"], margin=["inf"],
+                      terms=[a, a, b], held=[b, b, b, "16", "1"])
+        row = decompose(events, "C major", "C major", "1")
+        self.assertEqual(sum(row["pitches"]), 1.0)
+        self.assertNotIn("seventh_delta", row)
+        events["terms"] = [a, b, b]
+        with self.assertRaisesRegex(ValueError, "correlation"):
+            decompose(events, "C major", "C major", "1")
+
+    def test_check_diagnostics_identifies_preexisting_changes(self):
+        from copy import deepcopy
+        from seventh_regression import compare_traces
+
+        r = dict(target="C major", after="C minor", confidence=0., flip=None, prior_margin=-.04)
+        old = {"case": r}
+        new = deepcopy(old)
+        new["case"].update(after="C major", flip="minor->major", final_margin=.02)
+        raw = {"case": dict(target="C major", baseline=["C minor", 0], candidate=["C major", 0])}
+        compare_traces(raw, old, new)
+        new["case"]["prior_margin"] = 0.01
+        with self.assertRaisesRegex(ValueError, "pre-existing"):
+            compare_traces(raw, old, new)
+
+    def test_unchanged_total_cannot_hide_an_abstention_reason_switch(self):
+        from copy import deepcopy
+        from seventh_regression import follow9
+
+        old = {}
+        for j in range(768):
+            reason = None if j < 422 else "count" if j < 671 else "no-triad"
+            old[f"parallel-{j:03}/0/M/short/12"] = dict(
+                reject=reason, target="C major", after=None if reason else "C minor",
+                target_contrast=.5 if j < 226 else .8, support={"gap": .3 if j < 417 else .05})
+        new = deepcopy(old)
+        partition = follow9(old, new)
+        self.assertEqual(len(partition["unknown"]), 346)
+        i, j = partition["unknown"][0], partition["unknown"][-1]
+        new[i]["reject"], new[j]["reject"] = new[j]["reject"], new[i]["reject"]
+        with self.assertRaisesRegex(ValueError, "abstention"):
+            follow9(old, new)
+
+    def test_selected_batch_and_compiled_private_comparison(self):
+        from hashlib import sha256
+        import shutil
+        import subprocess
+        from calibrate import ROOT, before_seventh
+        from mode_build import ESTIMATOR
+        from seventh_lock import SELECTED, SOURCES
+        from seventh_patch import MODULE
+        from seventh_train import sources
+
+        original = before_seventh((ROOT / ESTIMATOR).read_text(encoding="utf-8"))
+        for name, content in sources(original, SELECTED).items():
+            self.assertEqual(sha256(content).hexdigest(), SOURCES[name])
+            self.assertEqual((ROOT / name).read_text(encoding="utf-8").encode(), content)
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            shutil.copytree(ROOT / "src", work / "src")
+            # Attach unit tests only in this build, leaving the selected source intact.
+            target = (work / MODULE).parent / "rescore"
+            target.mkdir()
+            shutil.copyfile(MODULES / "seventh_contracts.rs", target / "contracts.rs")
+            with (work / MODULE).open("a", encoding="utf-8") as out:
+                out.write("\n#[cfg(test)] mod contracts;\n")
+            binary = work / "contracts.exe"
+            subprocess.run(["rustc", "--edition=2024", "-F", "unsafe_code", "--test",
+                            work / "src/lib.rs", "-o", binary], check=True)
+            log = subprocess.check_output([binary, "tonality::rescore::contracts::"], text=True)
+            self.assertIn("2 passed", log)
