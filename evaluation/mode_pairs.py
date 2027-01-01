@@ -14,6 +14,12 @@ def paired(work, libs, jobs, *, reserved):
         training_corpus(work)
     code = (MODULES / "mode_pairs.rs").read_text(encoding="utf-8")
     code = replace_once(code, "cfg!(replication)", "true" if reserved else "false")
+    return compare(work, libs, jobs, code, 14496)
+
+
+def compare(work, libs, jobs, code, size):
+    if next(iter(libs)) != "baseline":
+        raise ValueError("the first output must be the baseline")
     externs = {"baseline": libs["baseline"]}
     for name, lib in libs.items():
         if name != "baseline":
@@ -29,7 +35,7 @@ def paired(work, libs, jobs, *, reserved):
         results = {k: [key or None, int(bits)] for k, key, bits in
                    zip(libs, fields[::2], fields[1::2], strict=True)}
         records[identity] = {"target": target, **results}
-    if len(records) != 14496:
+    if len(records) != size:
         raise ValueError("incomplete comparison")
     return dict(binary=digest(program), output=sha256(output.encode()).hexdigest(), rows=records)
 

@@ -85,17 +85,35 @@ def instrument(code):
         code = replace_once(code, line, line + "\n" + event)
     contrast = "let triad = signal.triads.strength(root);"
     if contrast in code:
+        # Also observe the true tonic if a different root wins or we abstain.
+        # The estimator sees no labels. Select a bin only in the parser.
+        marker = "let prominent = chroma.iter().filter(|&&x| x >= minimum).count();"
+        code = replace_once(code, marker, marker + r"""
+        if let Some(a) = audio {
+            let all = std::array::from_fn::<_, 12, _>(|i| a.signal.triads.strength(i));
+            println!("triads\t{all:?}");
+        }""")
         code = replace_once(code, contrast, contrast + r'println!("contrast\t{triad}");')
+    decision = "        if advantage >= 0.01 {"
+    if "audio.triad_support(" in code:
+        code = replace_once(code, decision, r'println!("challenge\t{advantage}");' + decision)
     return code
 
 
 def rank(scores, index, eligible=None):
     ranked = sorted(((x, i) for i, x in enumerate(scores) if eligible is None or i in eligible),
                     key=lambda item: -item[0])
-    top = ranked[0][1] if ranked else None
+    def key(pos):
+        if len(ranked) <= pos:
+            return None
+        i = ranked[pos][1]
+        return NOTES[i % 12] + (" minor" if i >= 12 else " major")
+
     return {
         "difference": scores[index] - scores[index + 12],
-        "best": NOTES[top % 12] + (" minor" if top >= 12 else " major") if ranked else None,
+        "best": key(0), "second": key(1),
+        "best_score": ranked[0][0] if ranked else None,
+        "second_score": ranked[1][0] if len(ranked) > 1 else None,
         "gap": ranked[0][0] - ranked[1][0] if len(ranked) > 1 else None,
     }
 
@@ -107,6 +125,8 @@ def parse(events, ref, result, confidence):
     reject = events.get("reject", [None])[0]
     row = dict(target=ref, after=result or None, confidence=float(confidence), prominent=n,
                before=None, reject=reject, flip=None)
+    if "triads" in events:
+        row["target_contrast"] = json.loads(events["triads"][0])[root]
     if "profile" not in events:
         if not reject or result:
             raise ValueError("unexplained exit")
@@ -137,6 +157,9 @@ def parse(events, ref, result, confidence):
     row["scored"] = rank(scores("scored"), root)
     row["selection"] = rank(scores("scored"), root, eligible)
     best, second = map(float, events["top"])
+    for actual, field in ((best, "best_score"), (second, "second_score")):
+        if (None if actual == -math.inf else actual) != row["selection"][field]:
+            raise ValueError("score mismatch")
     if math.isfinite(second) and best - second != row["selection"]["gap"]:
         raise ValueError("gap mismatch")
     if reject:
@@ -150,6 +173,10 @@ def parse(events, ref, result, confidence):
     if before != result:
         row["flip"] = mode.lower() + "->" + result.split()[1]
     row["before"] = before
+    if "challenge" in events:
+        row["challenge"] = float(events["challenge"][0])
+        if (row["challenge"] >= 0.01) != (before != result):
+            raise ValueError("inconsistent alternate challenge")
     row["margin"] = float(events["margin"][0])
     if row["margin"] > best - second or row["confidence"] > min(1., best * min(1., (best - second) / .2)):
         raise ValueError("confidence increased")
@@ -174,14 +201,33 @@ def trace(work, tree, *, training=None):
         corpus(work, legacy=True)
     else:
         training_corpus(work)
+    rows = observe(work, tree, training or LEGACY)
+    if training is None and len(rows) != 384:
+        raise ValueError("wrong v2 panel")
+    return rows
+
+
+def observe(work, tree, driver):
     src = shutil.copytree(tree / "src", work / "observed/src")
     path = src / "tonality.rs"
     path.write_text(instrument(path.read_text(encoding="utf-8")), encoding="utf-8")
     libs = {"plain": library(work, tree, "plain"), "observed": library(work, src.parent, "observed")}
-    binary = runner(work, DRIVER + (training or LEGACY), libs, "observe")
+    binary = runner(work, DRIVER + driver, libs, "observe")
+    with subprocess.Popen([binary], text=True, stdout=subprocess.PIPE) as process:
+        try:
+            rows = read_trace(process.stdout)
+        except BaseException:
+            process.kill()
+            raise
+        if process.wait():
+            raise ValueError("trace failed")
+    return rows
+
+
+def read_trace(lines):
     rows, events = {}, {}
-    for line in subprocess.check_output([binary], text=True).splitlines():
-        name, *data = line.split("\t")
+    for line in lines:
+        name, *data = line.rstrip("\n").split("\t")
         if name == "end":
             identity, *output = data
             if identity in rows:
@@ -194,7 +240,7 @@ def trace(work, tree, *, training=None):
             if name in events:
                 raise ValueError("duplicate event")
             events[name] = data
-    if events or not rows or (training is None and len(rows) != 384):
+    if events or not rows:
         raise ValueError("incomplete trace")
     return rows
 
