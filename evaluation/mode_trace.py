@@ -44,6 +44,16 @@ fn main() {
 """
 
 
+TRAINING = r"""
+fn main() {
+    for x in corpus::mode_corpus::cases(false) {
+        let (rate, pcm) = x.render();
+        trace(&x.id(), x.case.tonic, x.case.mode, rate, &pcm);
+    }
+}
+"""
+
+
 def instrument(code):
     """No reference labels or case IDs pass through the estimator."""
     for line, event in [
@@ -73,6 +83,9 @@ def instrument(code):
          r'println!("margin\t{margin}");'),
     ]:
         code = replace_once(code, line, line + "\n" + event)
+    contrast = "let triad = signal.triads.strength(root);"
+    if contrast in code:
+        code = replace_once(code, contrast, contrast + r'println!("contrast\t{triad}");')
     return code
 
 
@@ -140,7 +153,14 @@ def parse(events, ref, result, confidence):
     row["margin"] = float(events["margin"][0])
     if row["margin"] > best - second or row["confidence"] > min(1., best * min(1., (best - second) / .2)):
         raise ValueError("confidence increased")
+    if not math.isfinite(row["margin"]):
+        if second != -math.inf or row["margin"] != math.inf:
+            raise ValueError("unexpected non-finite margin")
+        # One eligible triad has no runner-up. Record an absent gap.
+        row["margin"] = None
     if "final" in events:
+        if "contrast" in events:
+            row["contrast"] = float(events["contrast"][0])
         total, gap = map(float, events["final"])
         bass, sixth, leading, conflict, scale, independent = map(float, events.get("parts", [0] * 6))
         row["support"] = dict(bass=scale * bass, sixth=scale * sixth, leading=leading,
@@ -182,7 +202,7 @@ def trace(work, tree, *, training=None):
 def summary(rows):
     counts = Counter()
     for r in rows.values():
-        mode = r["target"].partition(" ")[2]
+        mode = r["target"].partition(" ")[2] or "tonic"
         a, b = r["before"], r["after"]
         if r["reject"]:
             counts[mode + "/" + r["reject"]] += 1
@@ -197,9 +217,15 @@ def summary(rows):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--revision", default=BASE)
+    parser.add_argument("--training", action="store_true")
     args = parser.parse_args()
+    if args.training and args.revision != BASE:
+        parser.error("only the baseline is observed on the training split")
     with TemporaryDirectory(prefix="sonorill-observe-") as tmp:
         root = Path(tmp)
-        data = trace(root, extract(root / "engine", args.revision))
+        data = trace(root, extract(root / "engine", args.revision),
+                     training=TRAINING if args.training else None)
+        if args.training and len(data) != 14496:
+            raise ValueError("wrong training set")
     print(json.dumps(summary(data), sort_keys=True), file=sys.stderr)
     print(json.dumps(data, sort_keys=True, indent=2, allow_nan=False))

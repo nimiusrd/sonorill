@@ -11,6 +11,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from mode_patch import edits
+
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = ROOT / "evaluation" / "calibration"
@@ -24,9 +26,17 @@ def replace_once(text, old, new):
     return text.replace(old, new)
 
 
+def historical_loop(source):
+    """Undo only the post-v2 vote when replaying the original searches."""
+    if "mod triads;" in source:
+        for before, after in reversed(edits("final")):
+            source = replace_once(source, after, before)
+    return source
+
+
 def instrument(source):
     """Use a trial vector in place of constants in a private build only."""
-    source = source.split("#[cfg(test)]", 1)[0]
+    source = historical_loop(source).split("#[cfg(test)]", 1)[0]
     source = replace_once(source, "mod tuning;", "pub(crate) mod trial;")
     source = re.sub(r"tuning::([A-Z_]+)", lambda m: "trial::params()." + m[1].lower(), source)
     for name in ("pub(crate) struct ChromaAccumulator", "struct PartialChords"):
@@ -56,7 +66,7 @@ def stage(dst, action, baseline, *, driver=None):
     else:
         for path in (ROOT / "src").rglob("*.rs"):
             name = path.relative_to(ROOT / "src")
-            if name == Path("main.rs") or (search and name == PARAMS):
+            if name == Path("main.rs") or (search and name in (PARAMS, Path("tonality/triads.rs"))):
                 continue
             target = dst / name
             target.parent.mkdir(parents=True, exist_ok=True)

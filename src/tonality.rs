@@ -1,5 +1,6 @@
 //! Fold spectral peaks into a track-level pitch-class distribution.
 
+mod triads;
 mod tuning;
 
 use std::fmt;
@@ -243,6 +244,14 @@ impl Evidence<'_> {
         // leading tone in the bass can also disambiguate the flat seventh.
         let flat = c(8) + c(10);
         let sixth = (c(9) - flat).max(0.0) - (c(8) - c(9) - c(11)).max(0.0);
+        // A borrowed sixth can outlast a clearly sounded third. Discount
+        // only the sixth that contradicts a triad on the selected tonic.
+        let triad = signal.triads.strength(root);
+        let sixth = if sixth * triad < 0.0 {
+            sixth * (1.0 - triad.abs())
+        } else {
+            sixth
+        };
         let missing = (1.0 - (c(3) + c(4)) / tuning::THIRD_FLOOR).max(0.0);
         let leading = missing * (bass(11) - bass(8)).max(0.0);
         let mixed = (c(3).min(c(4)) / tuning::MIXED_FLOOR).min(1.0);
@@ -298,6 +307,7 @@ pub(crate) struct ChromaAccumulator {
     ending: [f64; 12],
     bass: [f64; 12],
     partial: PartialChords,
+    triads: triads::Triads,
     peak_power: f64,
     peaks: Vec<(f64, f64)>,
 }
@@ -426,6 +436,9 @@ impl ChromaAccumulator {
             self.roots[i] += weight;
             self.ending[i] = self.ending[i] * decay + weight;
         }
+        if self.profile == KeyProfile::Loop {
+            self.triads.add(&folded, level * level);
+        }
         self.partial.add(folded, level * level);
         strengths
     }
@@ -493,6 +506,9 @@ impl ChromaAccumulator {
         }
         self.partial.amplitude = mix(self.partial.amplitude, dense.partial.amplitude);
         self.partial.pitched = mix(self.partial.pitched, dense.partial.pitched);
+        if self.profile == KeyProfile::Loop {
+            self.triads.blend(&dense.triads, weight);
+        }
     }
 
     // C major and A natural minor share all seven notes. Only when
