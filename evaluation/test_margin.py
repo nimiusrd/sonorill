@@ -161,7 +161,7 @@ class MarginTests(unittest.TestCase):
         from calibrate import replace_once
         from margin_build import driver
         from margin_lock import selected_edits
-        from mode_build import ESTIMATOR, library
+        from mode_build import ESTIMATOR, library, runner
         from mode_pairs import compare as measure
         from mode_stability import CHECK, compare as stability
 
@@ -176,6 +176,21 @@ class MarginTests(unittest.TestCase):
             (old / ESTIMATOR).write_text(source, encoding="utf-8")
             trees = {"baseline": old, "candidate": ROOT}
             libs = {k: library(work, v, k) for k, v in trees.items()}
+            # Exercise the public histogram path for every subset of the
+            # twelve pitches, including silence and ambiguous voicings.
+            histograms = """
+fn main() {
+    for mask in 0..4096 {
+        let bins = std::array::from_fn(|i| if mask & (1 << i) == 0 { 0.0 } else { 1.0 });
+        let a = baseline::Tonality::from_chroma(bins).unwrap();
+        let b = candidate::Tonality::from_chroma(bins).unwrap();
+        assert_eq!(a.key.map(|k| k.to_string()), b.key.map(|k| k.to_string()));
+        assert_eq!(a.chroma.map(f64::to_bits), b.chroma.map(f64::to_bits));
+        assert_eq!(a.confidence.to_bits(), b.confidence.to_bits());
+    }
+}
+"""
+            subprocess.run([runner(work, histograms, libs, "histograms")], check=True)
             code = replace_once(driver(False), "let exercises = cases(false);", """
     let exercises: Vec<_> = cases(false).into_iter().filter(|x|
         x.case.family == 6 && x.case.short && x.variant == 6

@@ -81,6 +81,9 @@ With **one third plus a borrowed sixth**, independent major matches rose only fr
 
 ## Reproduce
 
+Run this comparison at the #7 merge `d88ecb1c8ddf4e4235d9983ef952204f30d45129`.
+The [follow-up on parallel decisions](loop-margin.md) extends the observer and grouping code.
+
 macOS 27.3 arm64, rustc and Cargo 1.98.1, rustfmt 1.9.0, Python 3.14.7, Git 2.55.0. Use a checkout with history and LF endings and the Python 3.12+ standard library. From the repository root, set `CC0` to the parent of `pulse/` and `microlag/` from the [acquisition instructions](open-loops.md). Missing data puts adoption on hold. Each diagnostic JSON key encodes family, tonic index, mode, length and layer or variant.
 
 Replaying with three workers matched the five-worker predictions and confidence bits on all training inputs for all eight controls and three candidates. Rust debug and release each passed 179 baseline and 182 candidate tests. New checks cover co-occurrence, dense windows and [training examples at 12 tonics, two gains and different seams](calibration/mode_examples.rs).

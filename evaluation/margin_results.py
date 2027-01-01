@@ -1,8 +1,9 @@
 """Render #8 replication, paired regression, old errors and stability."""
 import argparse
 from collections import Counter
+from statistics import median
 
-from margin_metrics import panel
+from margin_metrics import panel, parallel_factors
 from margin_tables import detail, intro, matched
 from margin_trace import stage
 from mode_metrics import stats
@@ -39,6 +40,44 @@ def onsets(trace, rows):
             new = group["candidate"]
             line(mode, cause, group["n"], new["key"], new["parallel"],
                  group["n"] - new["tonic"] - new["unknown"], new["unknown"])
+
+
+def barriers(new, tracked):
+    """Exploratory mutually exclusive barriers on residual major→minor errors."""
+    print("\n### Why a parallel error remains · 残った同主短調誤りの内訳\n")
+    print("Exploratory. Count the first applicable condition from Kept through Other. "
+          "Kept = existing reversal. Skip = no final vote. Weak = q ≤ 0.5. Cap = gap > 0.1875 − 0.01. "
+          "Other = insufficient advantage after attenuation. The last two columns cover all "
+          "parallel errors with a vote, including weak evidence.\n")
+    print("探索的な内訳。Kept から Other の最初に該当する条件を数えます。既存の反転を維持、最終補正なし、"
+          "長三和音の根拠が弱い、上限でも反転不能、減衰後の票が足りないの順です。末尾2列は弱い例を含む最終補正対象全体です。")
+    header("Group", "P", "Kept", "Skip", "Weak", "Cap", "Other", "Gap > 0.1775", "Median gap")
+    single = {}
+    for i, r in new.items():
+        if i.startswith("parallel-") and "/M/" in i:
+            factors = parallel_factors(int(i.split("/")[-1]))
+            if "one" in factors and "sixth" in factors:
+                single.setdefault(factors[3], []).append(r)
+    for k, rows in [("v2 residual", tracked), *sorted(single.items())]:
+        counts = Counter()
+        gaps = []
+        for r in rows:
+            if r["after"] != r["target"].split()[0] + " minor":
+                continue
+            if "support" in r:
+                gaps.append(r["support"]["gap"])
+            if r["flip"]:
+                counts["kept"] += 1
+            elif "support" not in r:
+                counts["skip"] += 1
+            elif r["target_contrast"] <= 0.5:
+                counts["weak"] += 1
+            elif r["support"]["gap"] > 0.1875 - 0.01:
+                counts["cap"] += 1
+            else:
+                counts["other"] += 1
+        line(k, sum(counts.values()), *(counts[x] for x in ("kept", "skip", "weak", "cap", "other")),
+             sum(x > 0.1875 - 0.01 for x in gaps), f"{median(gaps):.5f}" if gaps else "—")
 
 
 def original(report):
@@ -83,6 +122,7 @@ def regression(report, old, new, full):
     print("Each row groups the baseline outcome. Counts on the right are after the change. "
           "正解・別主音・未判定以外は最初に逆の長短が優勢になった段階で分類。右側は変更後の件数。")
     onsets(old, raw)
+    barriers(new, [report["trace"]["candidate"][i] for i in report["tracked"]["residual"]])
     print("\n### Checks · 検査")
     header("Version", "Seam", "Gain", "−2", "+2", "Parallel flips", "Rescued", "Lost")
     for k in VERSIONS:
