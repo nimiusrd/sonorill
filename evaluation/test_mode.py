@@ -12,6 +12,7 @@ from unittest.mock import patch
 from calibrate import MODULES, ROOT, historical_loop, replace_once
 from mode_build import ESTIMATOR, audit, library, runner, training_corpus
 from mode_metrics import fresh_gates, guard, groups, legacy_gates, select, stats
+from margin_lock import selected_edits
 from mode_patch import edits
 from mode_regression import probe
 from mode_trace import instrument, parse
@@ -84,6 +85,10 @@ class ModeTests(unittest.TestCase):
         self.assertEqual(sha256(original.encode()).hexdigest(),
                          "faab142348b33ce93f067524f6893d372bc525a91466529b7ebb1edf9dc8634a")
         for before, after in edits("final"):
+            original = replace_once(original, before, after)
+        self.assertEqual(sha256(original.encode()).hexdigest(),
+                         "d0a7aa5726510fc6b861008c85880b7729c28112fdb8100fedc8e126b41c9165")
+        for before, after in selected_edits():
             original = replace_once(original, before, after)
         self.assertEqual(source, original)
 

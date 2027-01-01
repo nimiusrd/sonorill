@@ -637,3 +637,27 @@ fn the_quiet_third_of_a_short_chord_survives_different_excerpt_starts() {
         }
     }
 }
+
+#[test]
+fn one_brief_third_survives_a_longer_borrowed_sixth_and_a_flat_seventh() {
+    for (i, &tonic) in PITCH_CLASSES.iter().enumerate() {
+        let root = 48 + i as u8;
+        for (third, sixth, mode) in [(4, 8, Mode::Major), (3, 9, Mode::Minor)] {
+            let chord = |interval: u8, beats: usize| {
+                loop_tones(&[root, root + 7, root + interval], 3_675 * beats)
+            };
+            let mut pcm = chord(third, 1);
+            pcm.extend(chord(sixth, 2));
+            pcm.extend(chord(2, 2));
+            pcm.extend(chord(10, 1));
+            let expected = Some(Key { tonic, mode });
+            for gain in [1.0, 0.125] {
+                let mut samples: Vec<_> = pcm.iter().map(|x| x * gain).collect();
+                let result = Tonality::from_loop(11_025, 1, &samples).unwrap();
+                assert_eq!(result.key, expected, "{result:?}");
+                samples.rotate_left(2_617);
+                assert_eq!(Tonality::from_loop(11_025, 1, &samples).unwrap(), result);
+            }
+        }
+    }
+}
