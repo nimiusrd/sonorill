@@ -148,6 +148,8 @@ def factors(rows, name):
 
 
 def change(row, metric):
+    if row["labelled"] == 0 and metric in ("key", "parallel", "relative"):
+        return "—"
     return f"{row['baseline'][metric]}→{row['candidate'][metric]}"
 
 
@@ -157,7 +159,8 @@ def show_groups(table, full=False):
                                               k.split("/")[0], k.count("/"), k)):
         row = table[name]
         if not full and name.startswith("family/") and name.count("/") > 1:
-            continue
+            if not (name.startswith("family/parallel-") and name.endswith(("/major", "/minor"))):
+                continue
         line(name, row["n"], row["labelled"],
              *(change(row, k) for k in ("tonic", "key", "unknown", "parallel", "relative")),
              *(row["transitions"][k] for k in TRANSITIONS))
@@ -174,8 +177,8 @@ def diagnostic(trace):
     }
     if list(map(len, cohorts.values())) != [33, 31, 36]:
         raise ValueError("unexpected v2 diagnostic cohorts")
-    print("Positive favors major. Means at the correct tonic. The tonic vote adds equally to both modes. "
-          "正は長調寄り。正解主音での平均値。主音票は長短共通。")
+    print("Positive favors major. Means at the correct tonic. The tonic vote adds equally to both modes. M = major, m = minor. "
+          "M は長調、m は短調。正は長調寄り。正解主音での平均値。主音票は長短共通。")
     stages({f"{k} (v2)": [old[i] for i in ids] for k, ids in cohorts.items()})
     header("v2 cohort", "N", "K after", "P after", "U after", "Wrong tonic", "Sixth mean after")
     for label, ids in cohorts.items():
@@ -205,6 +208,8 @@ def diagnostic(trace):
 
 def regression(report, full):
     print("# Paired results · 対応のある比較\n")
+    if report["alerts"]:
+        print("Hold · 保留 — " + ", ".join(report["alerts"]) + "\n")
     print("v2 → locked candidate. N = all, L = mode labels. T (tonic) and U (unknown) use N. "
           "K (exact), P (parallel error) and R (relative error) use L. "
           "C = correct for available label, W = decided error. CW means C→W. "
@@ -214,6 +219,9 @@ def regression(report, full):
           "系列と長短調・長さの組合せは --full で出力します。")
     for key, title in [("fresh", "Replication · 独立検証"), ("v1", "v1"), ("v2", "v2"), ("cc0", "CC0")]:
         print("\n## " + title)
+        if key == "cc0" and key not in report:
+            print("\nIncomplete · 未完了")
+            continue
         table = report[key]
         if key == "fresh":
             raw = report["replication"]["rows"]
@@ -225,14 +233,23 @@ def regression(report, full):
         if key == "fresh":
             print("\n### Parallel by factor · 同主調の因子別内訳")
             factors(raw, "candidate")
+            print("\n### Confidence across versions · 版をまたいだ確信度の比較")
+            header("Key · キー", "Lower · 低下", "Same · 同じ", "Higher · 上昇")
+            for same, label in [(True, "Same · 同一"), (False, "Changed · 変化")]:
+                # Confidence is non-negative, so its unsigned IEEE bits have the same order.
+                differences = [r["candidate"][1] - r["baseline"][1] for r in raw.values()
+                               if (r["candidate"][0] == r["baseline"][0]) == same]
+                line(label, sum(d < 0 for d in differences), differences.count(0),
+                     sum(d > 0 for d in differences))
     for steps in ("-2", "2"):
+        if steps not in report.get("shifted", {}) or steps not in report.get("tracking", {}):
+            continue
         print(f"\n### CC0 {int(steps):+d}")
         a, b = report["tracking"][steps]
         print(f"\nTracking · 追従 {a}→{b} / 59")
         t = report["shifted"][steps]
         show_groups(t if full else {k: t[k] for k in ("all", "all/short", "all/long")}, full)
     diagnostic(report["trace"])
-
 
 
 def read(path):

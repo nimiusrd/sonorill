@@ -358,6 +358,8 @@ cargo run --release --frozen --example throughput
 
 ## 実録音での検証
 
+[ループの同主調判定](evaluation/loop-mode.ja.md)では、短く鳴る3度と矛盾する6度の影響を弱めました。独立検証で同主調の完全一致は5,873→6,140/13,824件、CC0 の完全一致は24/29件のままでした。
+
 [ループ係数 v2 の選定と評価](evaluation/loop-calibration-v2.ja.md)には、主音と完全 5 度の票を区別する条件、短い持続低音の検証、同主調の判定が悪化した例を記録しています。
 
 [CC0 59 件の取得・検証手順](evaluation/open-loops.ja.md)と、[v1 の採用を保留した理由](evaluation/loop-calibration.ja.md)も参照できます。

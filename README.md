@@ -664,6 +664,10 @@ access, memory and playback under load separately in the host application.
 
 ## Accuracy on recordings
 
+[Parallel loop keys](evaluation/loop-mode.md) examines a brief third against a conflicting sixth.
+On 13,824 held-out examples from six families, exact matches rose from 5,873
+to 6,140. CC0 exact matches stayed at 24/29.
+
 [Loop calibration v2](evaluation/loop-calibration-v2.md) covers the tonic and fifth
 constraint, short pedal validation and regressions on parallel keys.
 See also the [59-loop CC0 protocol](evaluation/open-loops.md) and the
