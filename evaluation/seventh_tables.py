@@ -10,6 +10,7 @@ from mode_metrics import category, delta, stats
 from mode_tables import change, header, line, outcomes, panel as panel7, read, show_groups
 from regression_v2 import Pair, VERSIONS
 from seventh_build import BASE
+from seventh_lock import PLAN, SELECTED, SOURCES
 from seventh_metrics import check_grid, decode, gates, invariants, panel, select
 from seventh_patch import CANDIDATES
 
@@ -164,11 +165,27 @@ def verified_rows(run, names):
     return ordered
 
 
+def check_scope(rows, trace, *, previous=False):
+    """Ensure that no diagnostic silently drops even a single paired case."""
+    expected = set()
+    for i in rows:
+        if i.startswith("parallel-") and "/M/" in i:
+            if previous:
+                expected.add(i)
+            else:
+                _, sixth, _, count, _ = decode(int(i.rsplit("/", 1)[1]))
+                if count == "one" and sixth.startswith("flat"):
+                    expected.add(i)
+    if len(expected) != (6144 if previous else 4608) or trace.keys() != expected:
+        raise ValueError("incomplete or out-of-scope diagnostic")
+
+
 def training(run, trace, full):
-    if run["base"] != BASE or len(trace) != 4608:
-        raise ValueError("wrong baseline or diagnostic size")
+    if run["base"] != BASE or run["sources"][SELECTED] != SOURCES:
+        raise ValueError("wrong training builds")
     rows = verified_rows(run, CANDIDATES)
     check_grid(rows, False)
+    check_scope(rows, trace)
     matched(trace, rows, "baseline")
     tables = {k: panel(rows, k) for k in ("baseline", *CANDIDATES)}
     failures = {k: gates(tables[k]) + invariants(rows, k) for k in CANDIDATES}
@@ -204,6 +221,38 @@ def training(run, trace, full):
         paired(rows, selected)
 
 
+def ceiling(old, new, ids):
+    """Diagnostic upper bound with the chosen profiles and relative votes held fixed."""
+    errors = [i for i in ids if old[i]["after"] == old[i]["target"].split()[0] + " minor"]
+    available = [i for i in errors if "support" in old[i] and old[i]["before"] == old[i]["after"]]
+    # −gap is M−m when minor won. Remove the whole −2p, once.
+    possible = [i for i in available if -old[i]["support"]["gap"] - old[i]["seventh_delta"] >= .01]
+    corrected = {i for i in errors if new[i]["after"] == old[i]["target"]}
+    if not corrected.issubset(possible):
+        raise ValueError("a recovered error exceeded the seventh-only bound")
+    return (len(errors), len(available), len(available) - len(possible), len(possible),
+            sum(old[i]["span"] > .5 for i in possible), len(corrected))
+
+
+def ceilings(report):
+    print("\n### Seventh-only bound · 短7度だけを戻す場合の上限\n")
+    print("For parallel-minor errors reaching the comparison without an earlier reversal, "
+          "even a full refund requires −gap + 2p ≥ 0.01. This bound ignores eligibility and attenuation. "
+          "Peak and span use > 1/2. This diagnostic does not select a build.\n")
+    print("同主短調の誤りのうち既存の反転がなく比較まで進んだ例で、短7度票を全額取り除いても "
+          "−gap + 2p が 0.01 に届かなければ反転できません。上限は適格条件と減衰を無視。"
+          "強は長短差が1/2超。集計は固定後の診断専用です。")
+    header("Slice", "M→m", "Compared", "Below threshold", "Upper bound", "Within bound and span strong", "Corrected")
+    for panel, label in (("pr9", "#9"), ("replication", "Independent")):
+        a, b = (report[panel]["trace"][v] for v in VERSIONS)
+        ids = (report["tracked9"]["minor"] if panel == "pr9" else
+               [i for i in a if decode(int(i.rsplit("/", 1)[1]))[0] != "absent"])
+        line(label, *ceiling(a, b, ids))
+        for strong in (False, True):
+            subset = [i for i in ids if (a[i]["target_contrast"] > .5) == strong]
+            line(label + (" peak strong" if strong else " peak weak"), *ceiling(a, b, subset))
+
+
 def previous(report, full):
     data = report["pr9"]
     a, b = (data["trace"][v] for v in VERSIONS)
@@ -232,6 +281,18 @@ def previous(report, full):
             line(*tags, len(keys), *("/".join(f"{mean(r[f][j] for r in values):.2f}" for j in (0, 1))
                  for f in ("hits", "longest")), f"{median(r['support']['gap'] for r in values):.5f}",
                  sum(r["support"]["gap"] > .1775 for r in values), sum(b[i]["after"] == b[i]["target"] for i in keys))
+    print("\n### Remaining within the bound · 上限内で残った誤り\n")
+    print("The full return of 2p would reach +0.01 on these #9 cases, but the actual comparison "
+          "does not. #9 で 2p を全て戻せば +0.01 に届くが、実際の比較では届かなかった ID。")
+    header("ID", "Minor third", "Major third", "Span", "−gap + 2p", "Actual M−m")
+    for i in sorted(wrong):
+        x, y = a[i], b[i]
+        if x["before"] != x["after"] or "support" not in x or y["after"] == x["target"]:
+            continue
+        limit = -x["support"]["gap"] - x["seventh_delta"]
+        if limit >= .01:
+            line(i, *(f"{v:.6f}" for v in x["thirds"]), f"{x['span']:.6f}",
+                 f"{limit:+.6f}", f"{y['final_margin']:+.6f}")
     components({"#9": [a[i] for i in wrong], **cohorts, "new": [b[i] for i in wrong]})
     if full:
         header("ID", "Ref", "Old", "New", "Reason", "Peak", "Span", "Final Δ")
@@ -240,12 +301,38 @@ def previous(report, full):
                  a[i]["target_contrast"], a[i]["span"], b[i].get("final_delta", "—"))
 
 
+def confidence(rows):
+    print("\n### Direction and confidence · 長短変更と確信度\n")
+    print("Direction counts predictions even for tonic-only labels and wrong tonics. "
+          "Confidence counts cover every input. 長短の変更は主音のみのラベルや主音違いも含む予測の変化。確信度は全入力を集計。")
+    header("Task", "N", "M→m", "m→M", "Tonic or U change", "Confidence ↓", "Unchanged", "Confidence ↑")
+    counts = {}
+    for i, r in rows.items():
+        a, x = r["baseline"]
+        b, y = r["candidate"]
+        kind = i.split("-")[0]
+        tags = ["all", kind]
+        if kind == "open":
+            tags.append("no-third" if int(i.rsplit("/", 1)[1]) < 4 else "fifth-only")
+        for tag in tags:
+            c = counts.setdefault(tag, Counter())
+            c["n"] += 1
+            if (a and a.split()[0]) != (b and b.split()[0]):
+                c["tonic"] += 1
+            elif a != b:
+                c[a.split()[1]] += 1
+            c[(y > x) - (y < x)] += 1
+    for k, c in sorted(counts.items()):
+        line(k, *(c[t] for t in ("n", "major", "minor", "tonic", -1, 0, 1)))
+
+
 def report_tables(report, full):
     from seventh_regression import compare_traces, follow9
-    if report["base"] != BASE:
+    if (report["base"], report["plan"], report["selected"]) != (BASE, PLAN, SELECTED):
         raise ValueError("wrong comparison")
     for p in ("pr9", "replication"):
         d = report[p]
+        check_scope(d["rows"], d["trace"]["baseline"], previous=p == "pr9")
         compare_traces(d["rows"], *(d["trace"][v] for v in VERSIONS))
     if follow9(*(report["pr9"]["trace"][v] for v in VERSIONS)) != report["tracked9"]:
         raise ValueError("wrong #9 tracking")
@@ -257,6 +344,8 @@ def report_tables(report, full):
         raise ValueError("unreported failure on replication")
     intro("Independent replication and regression · 独立検証と回帰")
     print(f"\n`{BASE}` → {report['selected']} `{report['lock']}` · output SHA-256 `{run['output']}`")
+    print("\nM→m and m→M count parallel errors by reference mode except in the prediction-change "
+          "table. M→m、m→M は予測変更の表を除き正解ラベルから見た同主調誤り。")
     if report["alerts"]:
         print("\nHold · 保留 — " + ", ".join(report["alerts"]))
     print("\n## Independent · 独立検証")
@@ -268,17 +357,24 @@ def report_tables(report, full):
     for v in VERSIONS:
         samples.update(matched_slices(run["trace"][v], v))
     components(samples)
+    confidence(rows)
+    print("\n### Stability · 安定性\n")
+    print("Seam, gain and tracking use all 48,000 cases. The last three columns compare each "
+          "version with its own final mode challenges disabled on the parallel panel. "
+          "切れ目・音量・移調の分母は48,000件。最後の3列は同主調で各版の最終比較を全て無効にした場合との差。")
     header("Version", "Seam", "Gain", "−2", "+2", "Parallel flips", "Saved", "Lost")
     for v in VERSIONS:
         s = report["stability"][v]
         line(v, *(s.get(k, 0) for k in ("seam", "gain_key", "-2", "+2", "parallel_flips",
                                       "parallel_saved", "parallel_lost")))
+    ceilings(report)
     previous(report, full)
     for k, fn in [("pr9", panel9), ("pr7", panel7)]:
         print("\n### " + k.upper() + " · " + ("13,344" if k == "pr9" else "14,496"))
-        t = fn(report[k]["rows"], "candidate")
-        show_groups(t if full else {g: r for g, r in t.items() if g.split("/")[0] in
-                    ("parallel", "relative", "all", "single") and g.count("/") <= 1})
+        t = fn(verified_rows(report[k], ("candidate",)), "candidate")
+        show_groups(t if full else {g: r for g, r in t.items() if
+                    (g.split("/")[0] in ("parallel", "relative", "all", "single") and g.count("/") <= 1)
+                    or g in ("single/b7/major", "single/no-b7/major")})
     for k in ("v1", "v2", "cc0"):
         if k in report:
             print("\n## " + k.upper())
@@ -287,6 +383,7 @@ def report_tables(report, full):
                                                      "parallel/minor", "parallel/major", "parallel/short")})
     if "cc0" in report:
         checks = report["cc0_checks"]
+        print("\n## CC0 stability · CC0 の安定性")
         header("Semitones", "Tracking /59", "Chroma /59", "Seams (baseline, candidate)")
         for shift in ("0", "-2", "2"):
             line(shift, "→".join(map(str, report["tracking"].get(shift, []))) or "—",

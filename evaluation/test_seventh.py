@@ -85,6 +85,14 @@ class SeventhTests(unittest.TestCase):
         check_grid(rows, False)
         with self.assertRaises(ValueError):
             check_grid(rows, True)
+        from seventh_tables import check_scope
+        # A matching size alone would let an unpaired control replace a diagnostic.
+        trace = {i: None for i in rows if i.startswith("parallel-") and "/M/" in i
+                 and int(i.rsplit("/", 1)[1]) % 60 in (*range(3, 9), *range(18, 24))}
+        check_scope(rows, trace)
+        trace["parallel-00/0/M/short/0"] = trace.pop("parallel-00/0/M/short/4")
+        with self.assertRaisesRegex(ValueError, "diagnostic"):
+            check_scope(rows, trace)
         table = panel(rows, "trial")
         self.assertFalse(gates(table))
         self.assertEqual(table["target/major"]["transitions"]["WC"], 8)
@@ -200,3 +208,35 @@ class SeventhTests(unittest.TestCase):
                             work / "src/lib.rs", "-o", binary], check=True)
             log = subprocess.check_output([binary, "tonality::rescore::contracts::"], text=True)
             self.assertIn("2 passed", log)
+
+    def test_wav_probe_changes_only_the_third_and_inverts_the_second_channel(self):
+        from array import array
+        from io import BytesIO
+        import wave
+        from seventh_wav import encode, samples
+
+        a, b = (samples(11025, 0, third) for third in (3, 4))
+        self.assertEqual(len(a), 45937)
+        self.assertEqual(a[:7350], b[:7350])
+        self.assertNotEqual(a[7350:11025], b[7350:11025])
+        self.assertEqual(a[11025:], b[11025:])
+        for c in (1, 2):
+            with wave.open(BytesIO(encode(11025, a, c))) as inp:
+                self.assertEqual(inp.getparams()[:4], (c, 2, 11025, len(a)))
+                decoded = array("h", inp.readframes(len(a)))
+            self.assertEqual(decoded[::c], a)
+            if c == 2:
+                self.assertEqual(decoded[1::2], array("h", (-s for s in a)))
+
+    def test_seventh_bound_does_not_add_a_prior_challenge(self):
+        from seventh_tables import ceiling
+
+        def wrong(gap):
+            return dict(target="C major", before="C minor", after="C minor",
+                        support={"gap": gap}, seventh_delta=-.2, span=.8, prior_margin=-.02)
+
+        old = {"in": wrong(.18), "out": wrong(.21)}
+        rescued = dict(after="C major")
+        self.assertEqual(ceiling(old, {"in": rescued, "out": old["out"]}, old), (2, 2, 1, 1, 1, 1))
+        with self.assertRaises(ValueError):
+            ceiling(old, {"in": rescued, "out": rescued}, old)

@@ -2,10 +2,16 @@
 
 [日本語](README.ja.md)
 
-[Reconsidering the mode at a fixed tonic](loop-margin.md) increased
-parallel exact matches from 4,258 to 4,669 of 12,288 new synthetic loops.
-With one major third and a flat sixth, matches rose from 63 to 98 of 1,536.
-The subset with a flat seventh as well stayed at 0/768.
+[A brief major third against a flat seventh](loop-seventh.md)
+reports 59→117 exact matches on 3,072 synthetic loops with one major third,
+a flat sixth and a flat seventh. Accuracy remains low at 3.81%. Parallel major
+matches rose from 6,366 to 7,031 of 23,040. Tonics and abstentions did not
+change. CC0 exact matches stayed at 24/29.
+
+[Reconsidering the mode at a fixed tonic](loop-margin.md) previously
+raised parallel matches from 4,258 to 4,669 on 12,288 other synthetic loops.
+The 768 cases with a single major third, flat sixth and flat seventh had zero
+matches then. The new comparison recovers ten of those cases.
 
 [The previous parallel loop study](loop-mode.md) examines a brief third against a conflicting sixth.
 On 13,824 held-out examples from six families, exact matches rose from 5,873
