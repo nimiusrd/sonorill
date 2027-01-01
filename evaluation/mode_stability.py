@@ -58,7 +58,7 @@ def run(work, report, jobs):
     return compare(work, trees, libs, rows, code, jobs)
 
 
-def compare(work, trees, libs, rows, code, jobs, *, preserve_flips=False):
+def compare(work, trees, libs, rows, driver_code, jobs, *, preserve_flips=False):
     libs = libs.copy()
     # Observe the pre-vote public key and confidence in throwaway copies.
     # Compare to the unmodified builds used for the actual measurements.
@@ -70,7 +70,7 @@ def compare(work, trees, libs, rows, code, jobs, *, preserve_flips=False):
                             "if false && advantage >= 0.01 {")
         path.write_text(code, encoding="utf-8")
         libs["pre_" + name] = library(work, dest, "pre_" + name)
-    binary = runner(work, code, libs, "stability")
+    binary = runner(work, driver_code, libs, "stability")
     seen = set()
     counts = {k: Counter() for k in VERSIONS}
     for line in subprocess.check_output([binary, str(jobs)], text=True).splitlines():

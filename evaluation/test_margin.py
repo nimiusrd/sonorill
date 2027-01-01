@@ -2,6 +2,8 @@
 from copy import deepcopy
 from pathlib import Path
 import re
+import shutil
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -15,6 +17,20 @@ from mode_trace import rank, read_trace
 
 
 class MarginTests(unittest.TestCase):
+    def test_weak_or_conflicting_thirds_cannot_challenge(self):
+        # Exercise the private vote without adding a test hook to the library.
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            src = shutil.copytree(ROOT / "src", work / "src")
+            shutil.copyfile(MODULES / "margin_contracts.rs", src / "tonality/margin_contracts.rs")
+            with (src / "tonality.rs").open("a", encoding="utf-8") as f:
+                f.write("\n#[cfg(test)] mod margin_contracts;\n")
+            binary = work / "contracts.exe"
+            subprocess.run(["rustc", "--edition=2024", "-F", "unsafe_code", "--test", src / "lib.rs",
+                            "-o", binary], check=True)
+            log = subprocess.check_output([binary, "tonality::margin_contracts::"], text=True)
+            self.assertIn("1 passed", log)
+
     def test_old_cells_and_other_split_are_absent(self):
         symbols()
         source = (MODULES / "margin_corpus.rs").read_text()
@@ -100,3 +116,76 @@ class MarginTests(unittest.TestCase):
             for t in options.values():
                 t["relative"]["candidate"]["key"] -= 1
             self.assertIsNone(decide({})[1])
+
+    def test_old_failures_are_matched_by_id_and_relapses_are_visible(self):
+        from margin_regression import tracked_errors
+
+        v2 = {str(i): dict(target="C major", before="C minor" if i < 33 else "C major",
+                           after="C minor") for i in range(64)}
+        baseline = {k: dict(target=v["target"], after=v["before"]) for k, v in reversed(list(v2.items()))}
+        candidate = deepcopy(baseline)
+        candidate["0"]["after"] = "C major"
+        data = dict(baseline=baseline, candidate=candidate)
+        warnings = []
+        groups = tracked_errors(v2, data, warnings)
+        self.assertFalse(warnings)
+        self.assertEqual(set(groups["residual"]), {str(i) for i in range(33)})
+        self.assertEqual(set(groups["fixed"]), {str(i) for i in range(33, 64)})
+        candidate["33"]["after"] = None
+        tracked_errors(v2, data, warnings)
+        self.assertEqual(warnings, ["relapse 33"])
+        del candidate["35"]
+        with self.assertRaises(ValueError):
+            tracked_errors(v2, data, warnings)
+
+    def test_matching_keys_do_not_hide_stage_or_confidence_drift(self):
+        from margin_results import check_observers
+
+        raw = {"x": dict(target="C major", baseline=["C major", 0], candidate=["C major", 0])}
+        old = {"x": dict(target="C major", before="C major", after="C major", confidence=0.,
+                         flip=None, selection={"second": "C minor"})}
+        new = deepcopy(old)
+        new["x"]["challenge"] = -0.04
+        check_observers(raw, old, new)
+        new["x"]["selection"]["second"] = "A minor"
+        with self.assertRaises(ValueError):
+            check_observers(raw, old, new)
+        new = deepcopy(old)
+        new["x"]["confidence"] = 0.01
+        with self.assertRaises(ValueError):
+            check_observers(raw, old, new)
+
+    def test_stability_driver_against_actual_mode_changes(self):
+        # Exercise both compiled drivers on one training cell in every key.
+        # No Git history, holdout or external recordings are needed in CI.
+        from calibrate import replace_once
+        from margin_build import driver
+        from margin_lock import selected_edits
+        from mode_build import ESTIMATOR, library
+        from mode_pairs import compare as measure
+        from mode_stability import CHECK, compare as stability
+
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            stage_corpus(work, False)
+            old = work / "old"
+            shutil.copytree(ROOT / "src", old / "src")
+            source = (old / ESTIMATOR).read_text(encoding="utf-8")
+            for a, b in reversed(selected_edits()):
+                source = replace_once(source, b, a)
+            (old / ESTIMATOR).write_text(source, encoding="utf-8")
+            trees = {"baseline": old, "candidate": ROOT}
+            libs = {k: library(work, v, k) for k, v in trees.items()}
+            code = replace_once(driver(False), "let exercises = cases(false);", """
+    let exercises: Vec<_> = cases(false).into_iter().filter(|x|
+        x.case.family == 6 && x.case.short && x.variant == 6
+        && x.case.mode == Some(Mode::Minor)).collect();""")
+            code = replace_once(code, "13344", "12")
+            rows = measure(work, libs, 1, code, 12)["rows"]
+            self.assertTrue(any(r["target"] != r["baseline"][0] for r in rows.values()))
+            self.assertTrue(all(r["target"] == r["candidate"][0] for r in rows.values()))
+            check = CHECK.replace("corpus::mode_corpus", "corpus::margin_corpus")
+            check += "\nfn main() {" + code.split("fn main() {", 1)[1]
+            counts = stability(work, trees, libs, rows, check, 1, preserve_flips=True)
+            for key in ("seam", "gain_key", "-2", "+2"):
+                self.assertEqual(counts["candidate"][key], 12, key)
