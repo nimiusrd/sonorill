@@ -27,7 +27,7 @@ def groups(rows):
     for row in rows:
         task = row.family.split("-")[0]
         levels = ["all", "family/" + row.family]
-        if task in ("parallel", "relative", "open", "harmonic", "pedal", "rival"):
+        if task in ("parallel", "relative", "open", "mixed", "harmonic", "pedal", "rival"):
             levels.append(task)
         length = "short" if row.short else "long"
         for level in levels:

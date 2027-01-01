@@ -271,6 +271,25 @@ impl Evidence<'_> {
         (independent + tuning::LEADING_WEIGHT * leading - conflict)
             .clamp(-tuning::MODE_LIMIT, tuning::MODE_LIMIT)
     }
+
+    // A brief third may lose to a longer color tone even before the
+    // final vote. Only reconsider the mode at the selected loop tonic.
+    fn triad_support(self, chroma: &[f64; 12], root: usize, rival: Mode) -> f64 {
+        let c = |n: usize| chroma[(root + n) % 12];
+        let contrast = self.signal.triads.strength(root);
+        let (vote, third, other) = match rival {
+            Mode::Major => (contrast, c(4), c(3)),
+            Mode::Minor => (-contrast, c(3), c(4)),
+        };
+        if third <= other || third + other >= tuning::THIRD_FLOOR {
+            return 0.0;
+        }
+        // Require the stronger peak to exceed three times the competing
+        // peak plus the floor. Fade out when both thirds are present.
+        let clear = (2.0 * vote - 1.0).max(0.0);
+        let unmixed = (1.0 - other / tuning::MIXED_FLOOR).max(0.0);
+        tuning::MODE_LIMIT * clear * unmixed
+    }
 }
 
 const MIN_PEAK_SHARE: f64 = 0.01;
@@ -830,6 +849,13 @@ fn estimate_key(chroma: &[f64; 12], audio: Option<Evidence<'_>>) -> Option<(Key,
         let (rival, advantage) = match mode {
             Mode::Major => (Mode::Minor, -support - gap),
             Mode::Minor => (Mode::Major, support - gap),
+        };
+        // The two votes compete against the original gap. Never add
+        // the simultaneous triad to the sixth it already discounted.
+        let advantage = if cycle && advantage < 0.01 {
+            audio.triad_support(chroma, root, rival) - gap
+        } else {
+            advantage
         };
         if advantage >= 0.01 {
             mode = rival;

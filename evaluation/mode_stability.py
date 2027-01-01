@@ -49,6 +49,17 @@ fn compare(x: Exercise) -> String {
 def run(work, report, jobs):
     trees = archives(work, report["lock"])
     libs = {k: library(work, v, k) for k, v in trees.items()}
+    corpus(work, fresh=True)
+    main = (MODULES / "mode_pairs.rs").read_text(encoding="utf-8").split("fn main() {", 1)[1]
+    code = CHECK + "\nfn main() {" + main.replace("cfg!(replication)", "true")
+    rows = report["replication"]["rows"]
+    if len(rows) != 14496:
+        raise ValueError("incomplete replication")
+    return compare(work, trees, libs, rows, code, jobs)
+
+
+def compare(work, trees, libs, rows, driver_code, jobs, *, preserve_flips=False):
+    libs = libs.copy()
     # Observe the pre-vote public key and confidence in throwaway copies.
     # Compare to the unmodified builds used for the actual measurements.
     for name, tree in trees.items():
@@ -59,17 +70,15 @@ def run(work, report, jobs):
                             "if false && advantage >= 0.01 {")
         path.write_text(code, encoding="utf-8")
         libs["pre_" + name] = library(work, dest, "pre_" + name)
-    corpus(work, fresh=True)
-    main = (MODULES / "mode_pairs.rs").read_text(encoding="utf-8").split("fn main() {", 1)[1]
-    code = CHECK + "\nfn main() {" + main.replace("cfg!(replication)", "true")
-    binary = runner(work, code, libs, "stability")
-    rows = report["replication"]["rows"]
+    binary = runner(work, driver_code, libs, "stability")
     seen = set()
     counts = {k: Counter() for k in VERSIONS}
     for line in subprocess.check_output([binary, str(jobs)], text=True).splitlines():
         identity, old, new, va, vb, initial = line.split("\t")
         if identity in seen:
             raise ValueError("duplicate input")
+        if preserve_flips and old != initial and old != new:
+            raise ValueError("reversed an existing flip")
         seen.add(identity)
         for v, key, same in zip(VERSIONS, (old, new), (va, vb), strict=True):
             if (key or None) != rows[identity][v][0]:
@@ -88,7 +97,7 @@ def run(work, report, jobs):
                 other = "/".join([family, str((int(tonic) + shift) % 12), mode, length, variant])
                 counts[v][f"{shift:+}"] += shifted_match(
                     key or None, rows[other][v][0], shift, mode == "root")
-    if len(seen) != 14496 or seen != rows.keys():
+    if seen != rows.keys():
         raise ValueError("incomplete stability check")
     return counts
 

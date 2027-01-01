@@ -2,7 +2,12 @@
 
 [日本語](README.ja.md)
 
-[Parallel loop keys](loop-mode.md) examines a brief third against a conflicting sixth.
+[Reconsidering the mode at a fixed tonic](loop-margin.md) increased
+parallel exact matches from 4,258 to 4,669 of 12,288 new synthetic loops.
+With one major third and a flat sixth, matches rose from 63 to 98 of 1,536.
+The subset with a flat seventh as well stayed at 0/768.
+
+[The previous parallel loop study](loop-mode.md) examines a brief third against a conflicting sixth.
 On 13,824 held-out examples from six families, exact matches rose from 5,873
 to 6,140. CC0 exact matches stayed at 24/29.
 

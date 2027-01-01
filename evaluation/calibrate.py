@@ -11,6 +11,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from margin_lock import selected_edits
 from mode_patch import edits
 
 
@@ -27,7 +28,10 @@ def replace_once(text, old, new):
 
 
 def historical_loop(source):
-    """Undo only the post-v2 vote when replaying the original searches."""
+    """Undo both post-v2 decisions when replaying the original searches."""
+    if "audio.triad_support(" in source:
+        for before, after in reversed(selected_edits()):
+            source = replace_once(source, after, before)
     if "mod triads;" in source:
         for before, after in reversed(edits("final")):
             source = replace_once(source, after, before)
